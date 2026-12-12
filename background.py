@@ -25,7 +25,9 @@ PAUSA_TRAS_FALLO = float(os.environ.get("PAUSA_TRAS_FALLO", "120"))
 _lock = threading.Lock()
 _despertar = threading.Event()
 _prioridad = []  # índices pedidos con "Actualizar ahora"
-_iniciado = False
+_hilo = None       # hilo buscador
+_pid_hilo = None   # proceso donde corre el hilo (tras un fork hay que relanzarlo)
+_historial_cargado = False
 
 _estado = {
     "categorias": {},          # nombre -> {categoria, productos, actualizado}
@@ -36,6 +38,9 @@ _estado = {
     "paginas_hechas": 0,
     "paginas_total": 0,
     "revisadas_en_vuelta": 0,
+    "fase": "iniciando",           # iniciando | buscando | descansando
+    "proxima_vuelta": None,
+    "reinicios_hilo": 0,
     "inicio_vuelta": None,
     "ultima_vuelta_completa": None,
     "vueltas": 0,
@@ -190,11 +195,16 @@ def _atender_prioridad():
 
 # Segundos de espera tras arrancar antes de empezar a buscar (deja que la web
 # arranque y responda primero)
-RETRASO_INICIO_SEG = float(os.environ.get("RETRASO_INICIO_SEG", "60"))
+RETRASO_INICIO_SEG = float(os.environ.get("RETRASO_INICIO_SEG", "20"))
 
 
 def _bucle():
-    time.sleep(RETRASO_INICIO_SEG)
+    print(f"DEBUG: [FONDO] Hilo buscador corriendo (pid {os.getpid()})", file=sys.stderr, flush=True)
+    with _lock:
+        _estado["fase"] = "iniciando"
+    # Espera inicial, pero si alguien pide categorías se empieza de inmediato
+    _despertar.wait(timeout=RETRASO_INICIO_SEG)
+    _despertar.clear()
     while True:
         try:
             # Primero las que nunca se buscaron o llevan más tiempo sin actualizarse
@@ -205,6 +215,8 @@ def _bucle():
                 )
                 _estado["inicio_vuelta"] = _ahora()
                 _estado["revisadas_en_vuelta"] = 0
+                _estado["fase"] = "buscando"
+                _estado["proxima_vuelta"] = None
             for idx in orden:
                 _atender_prioridad()
                 while _procesar(idx, cancelable=True) == "interrumpida":
@@ -218,6 +230,9 @@ def _bucle():
                 _estado["inicio_vuelta"] = None
             print(f"DEBUG: [FONDO] Vuelta completa. Siguiente en {INTERVALO_MINUTOS:g} min", file=sys.stderr, flush=True)
             fin = time.time() + INTERVALO_MINUTOS * 60
+            with _lock:
+                _estado["fase"] = "descansando"
+                _estado["proxima_vuelta"] = datetime.fromtimestamp(fin, timezone.utc).isoformat(timespec="seconds")
             while time.time() < fin:
                 _despertar.wait(timeout=max(1, fin - time.time()))
                 _despertar.clear()
@@ -240,17 +255,33 @@ def _hay_que_pausar():
 
 
 def iniciar():
-    """Arranca el hilo de búsqueda (una sola vez por proceso)."""
-    global _iniciado
+    """Arranca el hilo buscador si no está corriendo en ESTE proceso.
+
+    Se llama al importar la app y en cada visita: si el hilo murió, o si quedó
+    en otro proceso (por ejemplo gunicorn con --preload, que arranca la app en
+    el proceso maestro y luego crea el worker), se vuelve a lanzar aquí."""
+    global _hilo, _pid_hilo, _historial_cargado
+    pid = os.getpid()
     with _lock:
-        if _iniciado:
+        if _hilo is not None and _hilo.is_alive() and _pid_hilo == pid:
             return
-        _iniciado = True
-    _cargar_historial()
+        relanzado = _hilo is not None
+        cargar = not _historial_cargado
+        _historial_cargado = True
+        _pid_hilo = pid
+        _hilo = threading.Thread(target=_bucle, name="buscador-ofertas", daemon=True)
+        if relanzado:
+            _estado["reinicios_hilo"] += 1
+    if cargar:
+        _cargar_historial()
     scraper.HOOK_PROGRESO = _progreso
     scraper.HOOK_CANCELAR = _hay_que_pausar
-    threading.Thread(target=_bucle, name="buscador-ofertas", daemon=True).start()
-    print("DEBUG: [FONDO] Búsqueda en segundo plano iniciada", file=sys.stderr, flush=True)
+    _hilo.start()
+    print(f"DEBUG: [FONDO] Búsqueda en segundo plano {'RELANZADA' if relanzado else 'iniciada'} (pid {pid})", file=sys.stderr, flush=True)
+
+
+def hilo_vivo():
+    return _hilo is not None and _hilo.is_alive() and _pid_hilo == os.getpid()
 
 
 def pedir_actualizacion(indices):
@@ -271,6 +302,10 @@ def resumen_estado():
             "en_proceso": _estado["en_proceso"],
             "en_proceso_numero": _estado["en_proceso_numero"],
             "en_proceso_desde": _estado["en_proceso_desde"],
+            "fase": _estado["fase"],
+            "proxima_vuelta": _estado["proxima_vuelta"],
+            "buscador_activo": hilo_vivo(),
+            "reinicios_hilo": _estado["reinicios_hilo"],
             "paginas_hechas": _estado["paginas_hechas"],
             "paginas_total": _estado["paginas_total"],
             "revisadas_en_vuelta": _estado["revisadas_en_vuelta"] if _estado["inicio_vuelta"] else None,

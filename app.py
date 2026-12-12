@@ -13,6 +13,13 @@ if os.environ.get("BUSQUEDA_EN_FONDO", "1") != "0":
     background.iniciar()
 
 
+@app.before_request
+def _asegurar_buscador():
+    # Si el buscador no está corriendo en este proceso, relanzarlo
+    if os.environ.get("BUSQUEDA_EN_FONDO", "1") != "0":
+        background.iniciar()
+
+
 def _indices_de(request_args):
     """Lee ?include=0,2,15 (índices 0-based). Sin include: todas las categorías."""
     include_str = (request_args.get("include") or "").strip()
