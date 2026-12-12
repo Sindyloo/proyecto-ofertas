@@ -11,7 +11,8 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from scraper import CATEGORIAS, obtener_ofertas_por_categoria
+import scraper
+from scraper import CATEGORIAS, BusquedaInterrumpida, obtener_ofertas_por_categoria
 
 HISTORIAL_FILE = "historial_ofertas.json"
 # Minutos de descanso entre una vuelta completa y la siguiente
@@ -30,6 +31,11 @@ _estado = {
     "categorias": {},          # nombre -> {categoria, productos, actualizado}
     "en_proceso": None,        # nombre de la categoría que se está buscando
     "en_proceso_numero": None,
+    "en_proceso_desde": None,
+    "en_proceso_cancelable": False,  # True si es de la vuelta normal (se puede pausar)
+    "paginas_hechas": 0,
+    "paginas_total": 0,
+    "revisadas_en_vuelta": 0,
     "inicio_vuelta": None,
     "ultima_vuelta_completa": None,
     "vueltas": 0,
@@ -112,12 +118,18 @@ def _guardar_historial():
         print(f"ERROR: [FONDO] No se pudo guardar el historial: {e}", file=sys.stderr, flush=True)
 
 
-def _procesar(idx):
+def _procesar(idx, cancelable=False):
+    """Busca una categoría. Devuelve True (bien), False (falló) o "interrumpida"
+    (se pausó para atender antes una categoría pedida con "Buscar ahora")."""
     categoria = CATEGORIAS[idx]
     nombre = categoria["name"]
     with _lock:
         _estado["en_proceso"] = nombre
         _estado["en_proceso_numero"] = idx + 1
+        _estado["en_proceso_desde"] = _ahora()
+        _estado["en_proceso_cancelable"] = cancelable
+        _estado["paginas_hechas"] = 0
+        _estado["paginas_total"] = 0
         anteriores = {}
         for c in _estado["categorias"].values():
             for p in c.get("productos", []):
@@ -149,6 +161,9 @@ def _procesar(idx):
                 }
             _guardar_historial()
         print(f"DEBUG: [FONDO] {nombre}: {len(productos)} ofertas en {time.time() - t:.0f}s", file=sys.stderr, flush=True)
+    except BusquedaInterrumpida:
+        print(f"DEBUG: [FONDO] {nombre}: pausada para atender categorías pedidas", file=sys.stderr, flush=True)
+        ok = "interrumpida"
     except Exception as e:
         print(f"ERROR: [FONDO] {nombre}: {e}", file=sys.stderr, flush=True)
         ok = False
@@ -156,7 +171,9 @@ def _procesar(idx):
         with _lock:
             _estado["en_proceso"] = None
             _estado["en_proceso_numero"] = None
-    if not ok:
+            _estado["en_proceso_desde"] = None
+            _estado["en_proceso_cancelable"] = False
+    if ok is False:
         print(f"DEBUG: [FONDO] Pausa de {PAUSA_TRAS_FALLO:g}s tras fallo en {nombre}", file=sys.stderr, flush=True)
         time.sleep(PAUSA_TRAS_FALLO)
     return ok
@@ -181,9 +198,13 @@ def _bucle():
                     key=lambda i: (_estado["categorias"].get(CATEGORIAS[i]["name"]) or {}).get("actualizado") or "",
                 )
                 _estado["inicio_vuelta"] = _ahora()
+                _estado["revisadas_en_vuelta"] = 0
             for idx in orden:
                 _atender_prioridad()
-                _procesar(idx)
+                while _procesar(idx, cancelable=True) == "interrumpida":
+                    _atender_prioridad()  # luego se retoma la categoría pausada
+                with _lock:
+                    _estado["revisadas_en_vuelta"] += 1
                 time.sleep(PAUSA_ENTRE_CATEGORIAS)
             with _lock:
                 _estado["ultima_vuelta_completa"] = _ahora()
@@ -200,6 +221,18 @@ def _bucle():
             time.sleep(30)
 
 
+def _progreso(hechas, total):
+    with _lock:
+        _estado["paginas_hechas"] = hechas
+        _estado["paginas_total"] = total
+
+
+def _hay_que_pausar():
+    # Solo se pausa una categoría de la vuelta normal, nunca una pedida por el usuario
+    with _lock:
+        return _estado["en_proceso_cancelable"] and bool(_prioridad)
+
+
 def iniciar():
     """Arranca el hilo de búsqueda (una sola vez por proceso)."""
     global _iniciado
@@ -208,6 +241,8 @@ def iniciar():
             return
         _iniciado = True
     _cargar_historial()
+    scraper.HOOK_PROGRESO = _progreso
+    scraper.HOOK_CANCELAR = _hay_que_pausar
     threading.Thread(target=_bucle, name="buscador-ofertas", daemon=True).start()
     print("DEBUG: [FONDO] Búsqueda en segundo plano iniciada", file=sys.stderr, flush=True)
 
@@ -229,6 +264,10 @@ def resumen_estado():
             "con_datos": len(_estado["categorias"]),
             "en_proceso": _estado["en_proceso"],
             "en_proceso_numero": _estado["en_proceso_numero"],
+            "en_proceso_desde": _estado["en_proceso_desde"],
+            "paginas_hechas": _estado["paginas_hechas"],
+            "paginas_total": _estado["paginas_total"],
+            "revisadas_en_vuelta": _estado["revisadas_en_vuelta"] if _estado["inicio_vuelta"] else None,
             "inicio_vuelta": _estado["inicio_vuelta"],
             "ultima_vuelta_completa": _estado["ultima_vuelta_completa"],
             "ultima_actualizacion": max(actualizadas) if actualizadas else None,

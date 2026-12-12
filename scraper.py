@@ -575,6 +575,24 @@ def _pedir_pagina(params, page, intentos=5):
     raise ultimo_error
 
 
+class BusquedaInterrumpida(Exception):
+    """Se pausó la categoría para atender antes otra pedida por el usuario."""
+
+
+# Ganchos que usa la búsqueda en segundo plano (background.py):
+# HOOK_PROGRESO(paginas_hechas, paginas_totales) y HOOK_CANCELAR() -> bool
+HOOK_PROGRESO = None
+HOOK_CANCELAR = None
+
+
+def _avisar_progreso(hechas, total):
+    if HOOK_PROGRESO:
+        try:
+            HOOK_PROGRESO(hechas, total)
+        except Exception:
+            pass
+
+
 def obtener_productos_de_categoria(category_id, category_name, max_pages=None, vendedores=None):
     """Obtiene todos los productos de una categoría. Lee la página 1 para saber
     cuántas páginas hay y luego descarga el resto en paralelo."""
@@ -620,18 +638,29 @@ def obtener_productos_de_categoria(category_id, category_name, max_pages=None, v
     total_pages = min(-(-total // PRODUCTOS_POR_PAGINA), MAX_PAGES_SAFETY)
     if max_pages:
         total_pages = min(total_pages, max_pages)
+    _avisar_progreso(1, max(total_pages, 1))
     if total_pages <= 1:
         return all_results
 
     import threading
     abortar = threading.Event()
+    cancelada = threading.Event()
     fallos = []
+    hechas = [1]
+    lock_hechas = threading.Lock()
 
     def pagina(page):
-        if abortar.is_set():
+        if abortar.is_set() or cancelada.is_set():
+            return []
+        if HOOK_CANCELAR and HOOK_CANCELAR():
+            cancelada.set()
             return []
         try:
-            return marcar(_pedir_pagina(params, page).get("results", []) or [])
+            res = marcar(_pedir_pagina(params, page).get("results", []) or [])
+            with lock_hechas:
+                hechas[0] += 1
+                _avisar_progreso(hechas[0], total_pages)
+            return res
         except Exception as e:
             print(f"ERROR: [obtener_productos_de_categoria] Categoría '{category_name}' (ID: {category_id}) página {page}: {e}", file=sys.stderr, flush=True)
             fallos.append(page)
@@ -642,6 +671,9 @@ def obtener_productos_de_categoria(category_id, category_name, max_pages=None, v
     with ThreadPoolExecutor(max_workers=PAGINAS_EN_PARALELO) as pool:
         for results in pool.map(pagina, range(2, total_pages + 1)):
             all_results.extend(results)
+
+    if cancelada.is_set():
+        raise BusquedaInterrumpida(category_name)
 
     if abortar.is_set():
         # Resultado incompleto: mejor no reemplazar las ofertas que ya había
@@ -1071,6 +1103,8 @@ def obtener_ofertas_por_categoria(categoria):
             "productos": productos
         }
         
+    except BusquedaInterrumpida:
+        raise
     except Exception as e:
         print(f"ERROR: [obtener_ofertas_por_categoria] Error procesando categoría '{category_name}' (ID: {category_id}): {e}", file=sys.stderr, flush=True)
         return {"categoria": category_name, "productos": [], "error": str(e)}
