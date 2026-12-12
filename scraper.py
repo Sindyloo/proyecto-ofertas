@@ -537,7 +537,9 @@ _HTTP.headers.update({
 })
 # Páginas que se piden a la vez. Más = más rápido pero más riesgo de que
 # Falabella bloquee con 429. Como la búsqueda corre en segundo plano, 2 basta.
-PAGINAS_EN_PARALELO = int(os.environ.get("PAGINAS_EN_PARALELO", "2"))
+PAGINAS_EN_PARALELO = int(os.environ.get("PAGINAS_EN_PARALELO", "1"))
+# Pausa entre páginas: deja CPU libre para que la web responda (plan gratis)
+PAUSA_ENTRE_PAGINAS = float(os.environ.get("PAUSA_ENTRE_PAGINAS", "0.5"))
 PRODUCTOS_POR_PAGINA = 48
 
 
@@ -593,7 +595,7 @@ def _avisar_progreso(hechas, total):
             pass
 
 
-def obtener_productos_de_categoria(category_id, category_name, max_pages=None, vendedores=None):
+def obtener_productos_de_categoria(category_id, category_name, max_pages=None, vendedores=None, procesar_pagina=None):
     """Obtiene todos los productos de una categoría. Lee la página 1 para saber
     cuántas páginas hay y luego descarga el resto en paralelo."""
     from concurrent.futures import ThreadPoolExecutor
@@ -617,7 +619,9 @@ def obtener_productos_de_categoria(category_id, category_name, max_pages=None, v
             if isinstance(result, dict):
                 result["_categoria"] = category_name
                 result["_categoria_id"] = category_id
-        return results
+        # Si se indicó, filtrar la página ya mismo y quedarse solo con las ofertas
+        # (ahorra mucha memoria: Iluminación son ~9.600 productos crudos)
+        return procesar_pagina(results) if procesar_pagina else results
 
     try:
         data = _pedir_pagina(params, 1)
@@ -656,6 +660,8 @@ def obtener_productos_de_categoria(category_id, category_name, max_pages=None, v
             cancelada.set()
             return []
         try:
+            if PAUSA_ENTRE_PAGINAS:
+                time.sleep(PAUSA_ENTRE_PAGINAS)
             res = marcar(_pedir_pagina(params, page).get("results", []) or [])
             with lock_hechas:
                 hechas[0] += 1
@@ -955,7 +961,13 @@ def procesar_productos_de_categoria(results, category_name, marcas_omitir_adicio
         
         # Contador de productos válidos (con nombre y URL)
         productos_sin_filtro += 1
-        
+
+        # Descartar primero por descuento (la mayoría): así no se recorre todo el
+        # producto buscando disponibilidad, que gasta mucha CPU
+        if descuento_num < descuento_requerido:
+            productos_con_descuento_insuficiente += 1
+            continue
+
         # Verificar disponibilidad del producto
         # Buscar texto de disponibilidad en toda la estructura del producto
         campos_disponibilidad = buscar_texto_disponibilidad(item)
@@ -1007,11 +1019,8 @@ def procesar_productos_de_categoria(results, category_name, marcas_omitir_adicio
             disponibilidad_texto = "Asumido disponible (tiene precio y descuento)"
         
         # Filtrar productos no disponibles (solo si definitivamente no están disponibles)
-        if not disponible and campos_disponibilidad:
-            print(f"DEBUG: Producto no disponible omitido: {nombre[:50]}... (disponibilidad: {disponibilidad_texto})", file=sys.stderr, flush=True)
-            continue
-        elif not disponible and not campos_disponibilidad:
-            print(f"DEBUG: Producto sin campo de disponibilidad omitido: {nombre[:50]}... (precio: {precio}, descuento: {descuento_num:.1f}%)", file=sys.stderr, flush=True)
+        # (sin log por producto: en Render gastaba CPU y llenaba los logs)
+        if not disponible:
             continue
         
         # Filtrar productos según el descuento requerido (DESCUENTO_MINIMO_BUSQUEDA o el de la categoría)
@@ -1020,9 +1029,6 @@ def procesar_productos_de_categoria(results, category_name, marcas_omitir_adicio
             productos_con_descuento_insuficiente += 1
             continue
         
-        # Debug: mostrar productos que SÍ pasan el filtro
-        if descuento_num >= descuento_requerido:
-            print(f"DEBUG: [PRODUCTO ACEPTADO] {nombre[:50]}... - Descuento: {descuento_num:.1f}% - Original: {precio_original}, Promo: {precio_promo}, Disponible: {disponible}", file=sys.stderr, flush=True)
         
         # Formatear descuento para mostrar
         descuento = f"{descuento_num:.0f}%" if descuento_num > 0 else ""
@@ -1056,11 +1062,6 @@ def procesar_productos_de_categoria(results, category_name, marcas_omitir_adicio
     # Ordenar productos por precio de menor a mayor
     productos.sort(key=lambda x: x.get("precio_num", 0), reverse=False)
     
-    print(f"DEBUG: [{category_name}] Productos procesados: {productos_sin_filtro}, con descuento > {descuento_requerido}%: {len(productos)}", file=sys.stderr, flush=True)
-    print(f"DEBUG: Top 5 productos por precio (menor a mayor):", file=sys.stderr, flush=True)
-    for i, p in enumerate(productos[:5], 1):
-        print(f"  {i}. {p['marca']} - {p['nombre'][:40]}... - Precio: {p.get('precio', 'N/A')}", file=sys.stderr, flush=True)
-    
     return productos
 
 def obtener_ofertas_por_categoria(categoria):
@@ -1082,19 +1083,19 @@ def obtener_ofertas_por_categoria(categoria):
         # Si hay categoria_base, usar esa para obtener productos, pero procesar con el nombre especial
         category_name_for_api = categoria_base if categoria_base else category_name
         print(f"DEBUG: [obtener_ofertas_por_categoria] Obteniendo productos para categoría '{category_name}' (ID: {category_id}, nombre API: '{category_name_for_api}')", file=sys.stderr, flush=True)
-        results = obtener_productos_de_categoria(category_id, category_name_for_api, vendedores=vendedores)
-        print(f"DEBUG: [obtener_ofertas_por_categoria] Categoría '{category_name}': {len(results)} resultados obtenidos", file=sys.stderr, flush=True)
-        if not results:
-            print(f"DEBUG: [obtener_ofertas_por_categoria] Categoría '{category_name}': No se obtuvieron resultados", file=sys.stderr, flush=True)
-            return {"categoria": category_name, "productos": []}
-        
-        productos = procesar_productos_de_categoria(
-            results, 
-            category_name, 
-            marcas_omitir_adicionales=marcas_omitir,
-            marca_especial=marca_especial,
-            descuento_minimo=descuento_minimo
+        def procesar(results_pagina):
+            return procesar_productos_de_categoria(
+                results_pagina,
+                category_name,
+                marcas_omitir_adicionales=marcas_omitir,
+                marca_especial=marca_especial,
+                descuento_minimo=descuento_minimo
+            )
+
+        productos = obtener_productos_de_categoria(
+            category_id, category_name_for_api, vendedores=vendedores, procesar_pagina=procesar
         )
+        productos.sort(key=lambda x: x.get("precio_num", 0))
         
         print(f"DEBUG: [obtener_ofertas_por_categoria] Categoría '{category_name}': {len(productos)} productos procesados", file=sys.stderr, flush=True)
         

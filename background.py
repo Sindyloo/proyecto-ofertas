@@ -188,7 +188,13 @@ def _atender_prioridad():
         _procesar(idx)
 
 
+# Segundos de espera tras arrancar antes de empezar a buscar (deja que la web
+# arranque y responda primero)
+RETRASO_INICIO_SEG = float(os.environ.get("RETRASO_INICIO_SEG", "60"))
+
+
 def _bucle():
+    time.sleep(RETRASO_INICIO_SEG)
     while True:
         try:
             # Primero las que nunca se buscaron o llevan más tiempo sin actualizarse
