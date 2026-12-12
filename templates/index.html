@@ -829,8 +829,7 @@
         function cargarCategorias(indices) {
             indices = indices.slice().sort(function(a, b) { return a - b; });
             mostradas = indices;
-            localStorage.setItem('ofertas_seleccion', indices.join(','));
-            container.innerHTML = '';
+                        container.innerHTML = '';
             productosMarcasSeleccionadas = [];
             urlsMarcasSeleccionadas = new Set();
             ultimaActualizacionVista = null;
@@ -848,14 +847,13 @@
                     mostrarEstado(d.estado);
                     // Las que aún no tienen datos se piden solas al servidor (van primero)
                     var sinDatos = d.categorias.filter(function(c) { return c.pendiente; }).map(function(c) { return c.numero - 1; });
+                    // La cola pasa a ser exactamente lo marcado ahora (se descarta lo anterior)
+                    fetch('/api/refrescar?reemplazar=1&include=' + sinDatos.join(','), { method: 'POST' })
+                        .then(function(r) { return r.json(); })
+                        .then(function(r) { mostrarEstado(r.estado); })
+                        .catch(function() {});
                     if (sinDatos.length) {
-                        fetch('/api/refrescar?include=' + sinDatos.join(','), { method: 'POST' })
-                            .then(function(r) { return r.json(); })
-                            .then(function(r) {
-                                statusText.textContent = 'Mostrando ' + indices.length + ' categorías. ' + sinDatos.length + ' aún no tienen datos: ya se pidieron al servidor y aparecerán solas.';
-                                mostrarEstado(r.estado);
-                            })
-                            .catch(function() {});
+                        statusText.textContent = 'Mostrando ' + indices.length + ' categorías. ' + sinDatos.length + ' aún no tienen datos: ya se pidieron al servidor y aparecerán solas.';
                     }
                     clearInterval(temporizadorConsulta);
                     temporizadorConsulta = setInterval(consultarCambios, CONSULTA_CADA_MS);
@@ -1188,7 +1186,7 @@
                 alert('Selecciona al menos una categoría.');
                 return;
             }
-            fetch('/api/refrescar?include=' + selected.join(','), { method: 'POST' })
+            fetch('/api/refrescar?reemplazar=1&include=' + selected.join(','), { method: 'POST' })
                 .then(function(r) { return r.json(); })
                 .then(function(d) {
                     statusText.textContent = 'Listo: el servidor volverá a buscar esas categorías antes que las demás. Se actualizarán aquí solas.';
@@ -1216,16 +1214,7 @@
                 .catch(function(err) { statusText.textContent = 'No se pudo limpiar la cola: ' + err.message; });
         });
 
-        // Al abrir la página, mostrar la última selección usada
-        (function restaurarSeleccion() {
-            var guardada = (localStorage.getItem('ofertas_seleccion') || '').split(',')
-                .map(function(x) { return parseInt(x, 10); }).filter(function(n) { return !isNaN(n); });
-            var checks = document.querySelectorAll('.cat-checkbox');
-            guardada = guardada.filter(function(i) { return i < checks.length; });
-            if (!guardada.length) return;
-            guardada.forEach(function(i) { if (checks[i]) checks[i].checked = true; });
-            cargarCategorias(guardada);
-        })();
+        // (Sin carga automática al abrir: solo se busca lo que el usuario pide)
 
         // Funciones para el modal de imagen
         function abrirModalImagen(urlImagen, nombreProducto) {

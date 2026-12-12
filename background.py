@@ -28,6 +28,7 @@ _prioridad = []  # índices pedidos con "Actualizar ahora"
 _hilo = None       # hilo buscador
 _pid_hilo = None   # proceso donde corre el hilo (tras un fork hay que relanzarlo)
 _historial_cargado = False
+_cancelar_actual = threading.Event()  # detener la categoría en curso (ya no la quieren)
 
 _estado = {
     "categorias": {},          # nombre -> {categoria, productos, actualizado}
@@ -128,6 +129,7 @@ def _procesar(idx, cancelable=False):
     (se pausó para atender antes una categoría pedida con "Buscar ahora")."""
     categoria = CATEGORIAS[idx]
     nombre = categoria["name"]
+    _cancelar_actual.clear()
     with _lock:
         _estado["en_proceso"] = nombre
         _estado["en_proceso_numero"] = idx + 1
@@ -249,7 +251,10 @@ def _progreso(hechas, total):
 
 
 def _hay_que_pausar():
-    # Solo se pausa una categoría de la vuelta normal, nunca una pedida por el usuario
+    # Se detiene si el usuario ya no la quiere, o si es de la vuelta normal y
+    # hay categorías pedidas esperando
+    if _cancelar_actual.is_set():
+        return True
     with _lock:
         return _estado["en_proceso_cancelable"] and bool(_prioridad)
 
@@ -309,18 +314,35 @@ def hilo_vivo():
     return _hilo is not None and _hilo.is_alive() and _pid_hilo == os.getpid()
 
 
+def _detener_pedida_en_curso(salvo=()):
+    """Si lo que se está buscando es una categoría pedida que ya no se quiere,
+    detenerla (las de la vuelta normal se dejan seguir)."""
+    with _lock:
+        num = _estado["en_proceso_numero"]
+        pedida = _estado["en_proceso"] is not None and not _estado["en_proceso_cancelable"]
+    if pedida and num is not None and (num - 1) not in salvo:
+        _cancelar_actual.set()
+
+
 def limpiar_cola():
-    """Vacía la cola de categorías pedidas."""
+    """Vacía la cola de categorías pedidas y detiene la pedida en curso."""
     with _lock:
         _prioridad.clear()
+    _detener_pedida_en_curso()
 
 
-def pedir_actualizacion(indices):
-    """Pone categorías al frente de la cola (botón 'Actualizar ahora')."""
+def pedir_actualizacion(indices, reemplazar=False):
+    """Pone categorías al frente de la cola. Con reemplazar=True la cola pasa a
+    ser exactamente estas (lo que el usuario tiene marcado ahora)."""
+    indices = [i for i in indices if 0 <= i < len(CATEGORIAS)]
     with _lock:
+        if reemplazar:
+            _prioridad.clear()
         for i in indices:
-            if 0 <= i < len(CATEGORIAS) and i not in _prioridad:
+            if i not in _prioridad:
                 _prioridad.append(i)
+    if reemplazar:
+        _detener_pedida_en_curso(salvo=set(indices))
     _despertar.set()
 
 

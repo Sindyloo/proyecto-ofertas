@@ -78,8 +78,10 @@ def api_limpiar():
 @app.route("/api/refrescar", methods=["POST"])
 def api_refrescar():
     """Pone las categorías indicadas al frente de la cola de búsqueda."""
-    indices = _indices_de(request.args)
-    background.pedir_actualizacion(indices)
+    # Sin include = ninguna (nunca "todas": no queremos encolar 66 categorías)
+    indices = _indices_de(request.args) if (request.args.get("include") or "").strip() else []
+    reemplazar = request.args.get("reemplazar") == "1"
+    background.pedir_actualizacion(indices, reemplazar=reemplazar)
     return jsonify({"ok": True, "estado": background.resumen_estado()})
 
 if __name__ == "__main__":
