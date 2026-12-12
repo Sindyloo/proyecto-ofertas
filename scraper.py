@@ -543,6 +543,24 @@ PAUSA_ENTRE_PAGINAS = float(os.environ.get("PAUSA_ENTRE_PAGINAS", "0.5"))
 PRODUCTOS_POR_PAGINA = 48
 
 
+class BusquedaInterrumpida(Exception):
+    """Se pausó la categoría para atender antes otra pedida por el usuario."""
+
+
+# Ganchos que usa la búsqueda en segundo plano (background.py):
+# HOOK_PROGRESO(paginas_hechas, paginas_totales) y HOOK_CANCELAR() -> bool
+HOOK_PROGRESO = None
+HOOK_CANCELAR = None
+
+
+def _avisar_progreso(hechas, total):
+    if HOOK_PROGRESO:
+        try:
+            HOOK_PROGRESO(hechas, total)
+        except Exception:
+            pass
+
+
 def _pedir_pagina(params, page, intentos=5):
     """Pide una página a la API con reintentos. Si Falabella responde 429
     (demasiadas peticiones) espera cada vez más antes de volver a intentar."""
@@ -573,26 +591,13 @@ def _pedir_pagina(params, page, intentos=5):
         except requests.exceptions.RequestException as e:
             ultimo_error = e
         if intento < intentos - 1:
-            time.sleep(espera + random.random())
+            # Esperar en pasos cortos: si el usuario pide otra categoría, dejar esta ya
+            hasta = time.time() + espera + random.random()
+            while time.time() < hasta:
+                if HOOK_CANCELAR and HOOK_CANCELAR():
+                    raise BusquedaInterrumpida("pausada durante reintento")
+                time.sleep(0.5)
     raise ultimo_error
-
-
-class BusquedaInterrumpida(Exception):
-    """Se pausó la categoría para atender antes otra pedida por el usuario."""
-
-
-# Ganchos que usa la búsqueda en segundo plano (background.py):
-# HOOK_PROGRESO(paginas_hechas, paginas_totales) y HOOK_CANCELAR() -> bool
-HOOK_PROGRESO = None
-HOOK_CANCELAR = None
-
-
-def _avisar_progreso(hechas, total):
-    if HOOK_PROGRESO:
-        try:
-            HOOK_PROGRESO(hechas, total)
-        except Exception:
-            pass
 
 
 def obtener_productos_de_categoria(category_id, category_name, max_pages=None, vendedores=None, procesar_pagina=None):
@@ -625,6 +630,8 @@ def obtener_productos_de_categoria(category_id, category_name, max_pages=None, v
 
     try:
         data = _pedir_pagina(params, 1)
+    except BusquedaInterrumpida:
+        raise
     except Exception as e:
         print(f"ERROR: [obtener_productos_de_categoria] Categoría '{category_name}' (ID: {category_id}) página 1: {e}", file=sys.stderr, flush=True)
         raise RuntimeError(f"No se pudo leer la página 1 de '{category_name}': {e}")
@@ -667,6 +674,9 @@ def obtener_productos_de_categoria(category_id, category_name, max_pages=None, v
                 hechas[0] += 1
                 _avisar_progreso(hechas[0], total_pages)
             return res
+        except BusquedaInterrumpida:
+            cancelada.set()
+            return []
         except Exception as e:
             print(f"ERROR: [obtener_productos_de_categoria] Categoría '{category_name}' (ID: {category_id}) página {page}: {e}", file=sys.stderr, flush=True)
             fallos.append(page)

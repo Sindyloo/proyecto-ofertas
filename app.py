@@ -8,9 +8,10 @@ from datetime import datetime
 app = Flask(__name__)
 
 # La búsqueda corre sola en el servidor, aunque nadie tenga la página abierta.
+# Arranca con la primera visita (ver _asegurar_buscador), NO al importar: si
+# Render arranca la app con --preload, al importar estaríamos en el proceso
+# padre y el buscador quedaría donde la página no lo ve (y habría dos).
 # (Se puede apagar con BUSQUEDA_EN_FONDO=0, por ejemplo para pruebas.)
-if os.environ.get("BUSQUEDA_EN_FONDO", "1") != "0":
-    background.iniciar()
 
 
 @app.before_request
@@ -65,6 +66,13 @@ def api_ofertas():
         "estado": background.resumen_estado(),
         "categorias": background.obtener_categorias(indices, desde, descuento_minimo),
     })
+
+
+@app.route("/api/limpiar", methods=["POST"])
+def api_limpiar():
+    """Vacía la cola de categorías pedidas."""
+    background.limpiar_cola()
+    return jsonify({"ok": True, "estado": background.resumen_estado()})
 
 
 @app.route("/api/refrescar", methods=["POST"])

@@ -566,6 +566,7 @@
             <button type="button" id="btn-cargar-seleccion">Ver categorías seleccionadas</button>
             <button type="button" id="btn-cargar-todas">Ver todas las categorías</button>
             <button type="button" id="btn-actualizar-ahora" title="Vuelve a buscar ya estas categorías aunque tengan datos">🔄 Volver a buscar ahora</button>
+            <button type="button" id="btn-limpiar" title="Desmarca todo, vacía la pantalla y la cola de búsqueda">🧹 Limpiar</button>
         </div>
     </div>
     <h2 style="margin-top: 24px;">Categorías cargadas</h2>
@@ -1195,6 +1196,24 @@
                     if (!mostradas.length) cargarCategorias(selected);
                 })
                 .catch(function(err) { statusText.textContent = 'No se pudo pedir la búsqueda: ' + err.message; });
+        });
+
+        document.getElementById('btn-limpiar').addEventListener('click', function() {
+            document.querySelectorAll('.cat-checkbox:checked').forEach(function(cb) { cb.checked = false; });
+            mostradas = [];
+            localStorage.removeItem('ofertas_seleccion');
+            clearInterval(temporizadorConsulta);
+            container.innerHTML = '';
+            productosMarcasSeleccionadas = [];
+            urlsMarcasSeleccionadas = new Set();
+            renderizarGrillaMarcasSeleccionadas();
+            fetch('/api/limpiar', { method: 'POST' })
+                .then(function(r) { return r.json(); })
+                .then(function(d) {
+                    statusText.textContent = '🧹 Listo: pantalla y cola vacías. Marca las categorías que quieras y pulsa «Ver categorías seleccionadas».';
+                    mostrarEstado(d.estado);
+                })
+                .catch(function(err) { statusText.textContent = 'No se pudo limpiar la cola: ' + err.message; });
         });
 
         // Al abrir la página, mostrar la última selección usada

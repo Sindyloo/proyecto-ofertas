@@ -254,6 +254,29 @@ def _hay_que_pausar():
         return _estado["en_proceso_cancelable"] and bool(_prioridad)
 
 
+_candado = None  # archivo bloqueado por el proceso que busca
+
+
+def _tomar_candado():
+    """Solo UN proceso puede buscar. En Linux (Render) se usa un candado de
+    archivo; si otro proceso ya lo tiene, este no lanza su buscador."""
+    global _candado
+    if _candado is not None:
+        return True
+    try:
+        import fcntl
+    except ImportError:
+        return True  # Windows (uso local): un solo proceso, no hace falta
+    f = open("/tmp/buscador_ofertas.lock", "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return False
+    _candado = f
+    return True
+
+
 def iniciar():
     """Arranca el hilo buscador si no está corriendo en ESTE proceso.
 
@@ -265,6 +288,8 @@ def iniciar():
     with _lock:
         if _hilo is not None and _hilo.is_alive() and _pid_hilo == pid:
             return
+        if not _tomar_candado():
+            return  # otro proceso ya está buscando
         relanzado = _hilo is not None
         cargar = not _historial_cargado
         _historial_cargado = True
@@ -282,6 +307,12 @@ def iniciar():
 
 def hilo_vivo():
     return _hilo is not None and _hilo.is_alive() and _pid_hilo == os.getpid()
+
+
+def limpiar_cola():
+    """Vacía la cola de categorías pedidas."""
+    with _lock:
+        _prioridad.clear()
 
 
 def pedir_actualizacion(indices):
