@@ -567,9 +567,12 @@ def _pedir_pagina(params, page, intentos=5):
     p = dict(params, page=str(page))
     ultimo_error = None
     for intento in range(intentos):
+        if HOOK_CANCELAR and HOOK_CANCELAR():
+            raise BusquedaInterrumpida("detenida antes de pedir la página")
         espera = 1.5 * (intento + 1)
         try:
-            r = _HTTP.get(API_URL, params=p, timeout=20)
+            # Timeout corto: si Falabella se cuelga, no bloquear mucho rato
+            r = _HTTP.get(API_URL, params=p, timeout=10)
             if r.status_code == 429:
                 ra = r.headers.get("Retry-After", "")
                 espera = float(ra) if ra.isdigit() else 5 * (intento + 1)

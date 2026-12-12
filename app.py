@@ -68,20 +68,29 @@ def api_ofertas():
     })
 
 
-@app.route("/api/limpiar", methods=["POST"])
-def api_limpiar():
-    """Vacía la cola de categorías pedidas."""
-    background.limpiar_cola()
+def _indices_post():
+    # Sin include = ninguna (nunca "todas")
+    return _indices_de(request.args) if (request.args.get("include") or "").strip() else []
+
+
+@app.route("/api/vigilar", methods=["POST"])
+def api_vigilar():
+    """La selección del usuario pasa a ser lo único que el servidor busca."""
+    background.vigilar(_indices_post())
     return jsonify({"ok": True, "estado": background.resumen_estado()})
 
 
 @app.route("/api/refrescar", methods=["POST"])
 def api_refrescar():
-    """Pone las categorías indicadas al frente de la cola de búsqueda."""
-    # Sin include = ninguna (nunca "todas": no queremos encolar 66 categorías)
-    indices = _indices_de(request.args) if (request.args.get("include") or "").strip() else []
-    reemplazar = request.args.get("reemplazar") == "1"
-    background.pedir_actualizacion(indices, reemplazar=reemplazar)
+    """Volver a buscar ya estas categorías aunque estén al día."""
+    background.forzar(_indices_post())
+    return jsonify({"ok": True, "estado": background.resumen_estado()})
+
+
+@app.route("/api/limpiar", methods=["POST"])
+def api_limpiar():
+    """Dejar de buscar (hasta que el usuario vuelva a elegir)."""
+    background.limpiar()
     return jsonify({"ok": True, "estado": background.resumen_estado()})
 
 if __name__ == "__main__":

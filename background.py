@@ -1,7 +1,10 @@
 """Búsqueda de ofertas en segundo plano.
 
-Un hilo recorre todas las categorías una y otra vez, sin depender de que haya
-alguien con la página abierta. Los resultados se guardan en memoria y en
+El servidor mantiene al día SOLO las categorías que el usuario eligió
+("vigiladas"), sin depender de que haya alguien con la página abierta.
+Cada vez busca la vigilada que lleva más tiempo sin revisarse (primero las que
+nunca se buscaron); cuando todas están al día, descansa hasta que alguna
+vuelva a necesitar revisión. Los resultados se guardan en memoria y en
 historial_ofertas.json; la página solo lee lo último guardado.
 """
 import json
@@ -15,36 +18,34 @@ import scraper
 from scraper import CATEGORIAS, BusquedaInterrumpida, obtener_ofertas_por_categoria
 
 HISTORIAL_FILE = "historial_ofertas.json"
-# Minutos de descanso entre una vuelta completa y la siguiente
+VIGILADAS_FILE = "vigiladas.json"
+# Cada cuántos minutos se vuelve a revisar una categoría elegida
 INTERVALO_MINUTOS = float(os.environ.get("INTERVALO_MINUTOS", "20"))
 # Segundos de pausa entre categorías (para no saturar a Falabella y evitar 429)
 PAUSA_ENTRE_CATEGORIAS = float(os.environ.get("PAUSA_ENTRE_CATEGORIAS", "3"))
 # Si una categoría falla (ej. bloqueo 429), esperar esto antes de seguir
-PAUSA_TRAS_FALLO = float(os.environ.get("PAUSA_TRAS_FALLO", "120"))
+PAUSA_TRAS_FALLO = float(os.environ.get("PAUSA_TRAS_FALLO", "60"))
 
 _lock = threading.Lock()
-_despertar = threading.Event()
-_prioridad = []  # índices pedidos con "Actualizar ahora"
+_despertar = threading.Event()        # hay algo nuevo que hacer
+_cancelar_actual = threading.Event()  # dejar YA la categoría en curso
+_vigiladas = []    # índices que el usuario eligió (lo único que se busca)
+_forzadas = []     # índices a re-buscar ya ("Volver a buscar ahora")
+_intentos = {}     # nombre -> último intento (para no insistir en una que falla)
 _hilo = None       # hilo buscador
 _pid_hilo = None   # proceso donde corre el hilo (tras un fork hay que relanzarlo)
 _historial_cargado = False
-_cancelar_actual = threading.Event()  # detener la categoría en curso (ya no la quieren)
 
 _estado = {
     "categorias": {},          # nombre -> {categoria, productos, actualizado}
     "en_proceso": None,        # nombre de la categoría que se está buscando
     "en_proceso_numero": None,
     "en_proceso_desde": None,
-    "en_proceso_cancelable": False,  # True si es de la vuelta normal (se puede pausar)
     "paginas_hechas": 0,
     "paginas_total": 0,
-    "revisadas_en_vuelta": 0,
-    "fase": "iniciando",           # iniciando | buscando | descansando
-    "proxima_vuelta": None,
+    "fase": "iniciando",       # iniciando | buscando | al_dia | sin_categorias
+    "proxima_revision": None,
     "reinicios_hilo": 0,
-    "inicio_vuelta": None,
-    "ultima_vuelta_completa": None,
-    "vueltas": 0,
 }
 
 
@@ -124,9 +125,9 @@ def _guardar_historial():
         print(f"ERROR: [FONDO] No se pudo guardar el historial: {e}", file=sys.stderr, flush=True)
 
 
-def _procesar(idx, cancelable=False):
-    """Busca una categoría. Devuelve True (bien), False (falló) o "interrumpida"
-    (se pausó para atender antes una categoría pedida con "Buscar ahora")."""
+def _procesar(idx):
+    """Busca una categoría. Devuelve True (bien), False (falló) o
+    "interrumpida" (el usuario la desmarcó o pidió otra antes)."""
     categoria = CATEGORIAS[idx]
     nombre = categoria["name"]
     _cancelar_actual.clear()
@@ -134,9 +135,9 @@ def _procesar(idx, cancelable=False):
         _estado["en_proceso"] = nombre
         _estado["en_proceso_numero"] = idx + 1
         _estado["en_proceso_desde"] = _ahora()
-        _estado["en_proceso_cancelable"] = cancelable
         _estado["paginas_hechas"] = 0
         _estado["paginas_total"] = 0
+        _estado["fase"] = "buscando"
         anteriores = {}
         for c in _estado["categorias"].values():
             for p in c.get("productos", []):
@@ -155,8 +156,6 @@ def _procesar(idx, cancelable=False):
         # bloqueo temporal de Falabella (429): se conservan las ofertas anteriores.
         if not productos and previo and previo.get("productos"):
             print(f"DEBUG: [FONDO] {nombre}: 0 resultados, se conservan los anteriores", file=sys.stderr, flush=True)
-            with _lock:
-                previo["intento_fallido"] = _ahora()
             ok = False
         else:
             comparar_productos(productos, anteriores)
@@ -169,76 +168,88 @@ def _procesar(idx, cancelable=False):
             _guardar_historial()
         print(f"DEBUG: [FONDO] {nombre}: {len(productos)} ofertas en {time.time() - t:.0f}s", file=sys.stderr, flush=True)
     except BusquedaInterrumpida:
-        print(f"DEBUG: [FONDO] {nombre}: pausada para atender categorías pedidas", file=sys.stderr, flush=True)
+        print(f"DEBUG: [FONDO] {nombre}: detenida (el usuario cambió su selección)", file=sys.stderr, flush=True)
         ok = "interrumpida"
     except Exception as e:
         print(f"ERROR: [FONDO] {nombre}: {e}", file=sys.stderr, flush=True)
         ok = False
     finally:
         with _lock:
+            _intentos[nombre] = _ahora()
             _estado["en_proceso"] = None
             _estado["en_proceso_numero"] = None
             _estado["en_proceso_desde"] = None
-            _estado["en_proceso_cancelable"] = False
     if ok is False:
         print(f"DEBUG: [FONDO] Pausa de {PAUSA_TRAS_FALLO:g}s tras fallo en {nombre}", file=sys.stderr, flush=True)
-        time.sleep(PAUSA_TRAS_FALLO)
+        _despertar.wait(timeout=PAUSA_TRAS_FALLO)  # se corta si el usuario pide algo
     return ok
 
 
-def _atender_prioridad():
-    while True:
-        with _lock:
-            if not _prioridad:
-                return
-            idx = _prioridad.pop(0)
-        _procesar(idx)
+def _a_fecha(iso):
+    try:
+        d = datetime.fromisoformat(iso)
+        return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def _antiguedad_clave(i):
+    """Fecha de la última revisión (o intento) de la categoría; "" si nunca."""
+    nombre = CATEGORIAS[i]["name"]
+    act = (_estado["categorias"].get(nombre) or {}).get("actualizado") or ""
+    return max(act, _intentos.get(nombre) or "")
+
+
+def _pendientes():
+    """Vigiladas que necesitan revisión, de la más urgente a la menos.
+    (Llamar con _lock tomado.)"""
+    limite = time.time() - INTERVALO_MINUTOS * 60
+    salida = []
+    for i in sorted(_vigiladas, key=_antiguedad_clave):
+        d = _a_fecha(_antiguedad_clave(i))
+        if d is None or d.timestamp() <= limite:
+            salida.append(i)
+    return salida
+
+
+def _siguiente():
+    """Elige qué buscar: primero las forzadas, luego la vigilada más urgente.
+    Devuelve (indice, None) o (None, segundos_a_esperar)."""
+    with _lock:
+        if _forzadas:
+            return _forzadas.pop(0), None
+        if not _vigiladas:
+            _estado["fase"] = "sin_categorias"
+            _estado["proxima_revision"] = None
+            return None, None
+        pend = _pendientes()
+        if pend:
+            return pend[0], None
+        # Todas al día: esperar hasta que la más antigua necesite revisión
+        mas_antigua = min(_a_fecha(_antiguedad_clave(i)).timestamp() for i in _vigiladas)
+        proxima = mas_antigua + INTERVALO_MINUTOS * 60
+        _estado["fase"] = "al_dia"
+        _estado["proxima_revision"] = datetime.fromtimestamp(proxima, timezone.utc).isoformat(timespec="seconds")
+        return None, max(5, proxima - time.time())
 
 
 # Segundos de espera tras arrancar antes de empezar a buscar (deja que la web
-# arranque y responda primero)
-RETRASO_INICIO_SEG = float(os.environ.get("RETRASO_INICIO_SEG", "20"))
+# arranque y responda primero; si el usuario elige categorías se empieza ya)
+RETRASO_INICIO_SEG = float(os.environ.get("RETRASO_INICIO_SEG", "10"))
 
 
 def _bucle():
     print(f"DEBUG: [FONDO] Hilo buscador corriendo (pid {os.getpid()})", file=sys.stderr, flush=True)
-    with _lock:
-        _estado["fase"] = "iniciando"
-    # Espera inicial, pero si alguien pide categorías se empieza de inmediato
     _despertar.wait(timeout=RETRASO_INICIO_SEG)
-    _despertar.clear()
     while True:
         try:
-            # Primero las que nunca se buscaron o llevan más tiempo sin actualizarse
-            with _lock:
-                orden = sorted(
-                    range(len(CATEGORIAS)),
-                    key=lambda i: (_estado["categorias"].get(CATEGORIAS[i]["name"]) or {}).get("actualizado") or "",
-                )
-                _estado["inicio_vuelta"] = _ahora()
-                _estado["revisadas_en_vuelta"] = 0
-                _estado["fase"] = "buscando"
-                _estado["proxima_vuelta"] = None
-            for idx in orden:
-                _atender_prioridad()
-                while _procesar(idx, cancelable=True) == "interrumpida":
-                    _atender_prioridad()  # luego se retoma la categoría pausada
-                with _lock:
-                    _estado["revisadas_en_vuelta"] += 1
-                time.sleep(PAUSA_ENTRE_CATEGORIAS)
-            with _lock:
-                _estado["ultima_vuelta_completa"] = _ahora()
-                _estado["vueltas"] += 1
-                _estado["inicio_vuelta"] = None
-            print(f"DEBUG: [FONDO] Vuelta completa. Siguiente en {INTERVALO_MINUTOS:g} min", file=sys.stderr, flush=True)
-            fin = time.time() + INTERVALO_MINUTOS * 60
-            with _lock:
-                _estado["fase"] = "descansando"
-                _estado["proxima_vuelta"] = datetime.fromtimestamp(fin, timezone.utc).isoformat(timespec="seconds")
-            while time.time() < fin:
-                _despertar.wait(timeout=max(1, fin - time.time()))
-                _despertar.clear()
-                _atender_prioridad()
+            _despertar.clear()
+            idx, espera = _siguiente()
+            if idx is None:
+                _despertar.wait(timeout=espera)  # None = hasta que el usuario elija
+                continue
+            _procesar(idx)
+            _despertar.wait(timeout=PAUSA_ENTRE_CATEGORIAS)
         except Exception as e:
             print(f"ERROR: [FONDO] Error en el bucle: {e}", file=sys.stderr, flush=True)
             time.sleep(30)
@@ -251,12 +262,8 @@ def _progreso(hechas, total):
 
 
 def _hay_que_pausar():
-    # Se detiene si el usuario ya no la quiere, o si es de la vuelta normal y
-    # hay categorías pedidas esperando
-    if _cancelar_actual.is_set():
-        return True
-    with _lock:
-        return _estado["en_proceso_cancelable"] and bool(_prioridad)
+    # Se deja la categoría en curso si el usuario la desmarcó o pidió otra ya
+    return _cancelar_actual.is_set()
 
 
 _candado = None  # archivo bloqueado por el proceso que busca
@@ -285,7 +292,7 @@ def _tomar_candado():
 def iniciar():
     """Arranca el hilo buscador si no está corriendo en ESTE proceso.
 
-    Se llama al importar la app y en cada visita: si el hilo murió, o si quedó
+    Se llama en cada visita: si el hilo murió, o si quedó
     en otro proceso (por ejemplo gunicorn con --preload, que arranca la app en
     el proceso maestro y luego crea el worker), se vuelve a lanzar aquí."""
     global _hilo, _pid_hilo, _historial_cargado
@@ -304,6 +311,8 @@ def iniciar():
             _estado["reinicios_hilo"] += 1
     if cargar:
         _cargar_historial()
+        with _lock:
+            _cargar_vigiladas()
     scraper.HOOK_PROGRESO = _progreso
     scraper.HOOK_CANCELAR = _hay_que_pausar
     _hilo.start()
@@ -314,58 +323,81 @@ def hilo_vivo():
     return _hilo is not None and _hilo.is_alive() and _pid_hilo == os.getpid()
 
 
-def _detener_pedida_en_curso(salvo=()):
-    """Si lo que se está buscando es una categoría pedida que ya no se quiere,
-    detenerla (las de la vuelta normal se dejan seguir)."""
+def _guardar_vigiladas():
+    try:
+        with open(VIGILADAS_FILE, "w", encoding="utf-8") as f:
+            json.dump([CATEGORIAS[i]["name"] for i in _vigiladas], f, ensure_ascii=False)
+    except Exception as e:
+        print(f"ERROR: [FONDO] No se pudo guardar la selección: {e}", file=sys.stderr, flush=True)
+
+
+def _cargar_vigiladas():
+    try:
+        with open(VIGILADAS_FILE, "r", encoding="utf-8") as f:
+            nombres = json.load(f)
+    except Exception:
+        return
+    indice = {c["name"]: i for i, c in enumerate(CATEGORIAS)}
+    _vigiladas[:] = [indice[n] for n in nombres if n in indice]
+
+
+def vigilar(indices):
+    """La selección del usuario pasa a ser lo ÚNICO que el servidor busca.
+    Si lo que se está buscando ya no está elegido, se deja al instante."""
+    indices = [i for i in dict.fromkeys(indices) if 0 <= i < len(CATEGORIAS)]
     with _lock:
+        _vigiladas[:] = indices
+        _forzadas[:] = [i for i in _forzadas if i in indices]
         num = _estado["en_proceso_numero"]
-        pedida = _estado["en_proceso"] is not None and not _estado["en_proceso_cancelable"]
-    if pedida and num is not None and (num - 1) not in salvo:
+        _guardar_vigiladas()
+    if num is not None and (num - 1) not in indices:
         _cancelar_actual.set()
-
-
-def limpiar_cola():
-    """Vacía la cola de categorías pedidas y detiene la pedida en curso."""
-    with _lock:
-        _prioridad.clear()
-    _detener_pedida_en_curso()
-
-
-def pedir_actualizacion(indices, reemplazar=False):
-    """Pone categorías al frente de la cola. Con reemplazar=True la cola pasa a
-    ser exactamente estas (lo que el usuario tiene marcado ahora)."""
-    indices = [i for i in indices if 0 <= i < len(CATEGORIAS)]
-    with _lock:
-        if reemplazar:
-            _prioridad.clear()
-        for i in indices:
-            if i not in _prioridad:
-                _prioridad.append(i)
-    if reemplazar:
-        _detener_pedida_en_curso(salvo=set(indices))
     _despertar.set()
+
+
+def forzar(indices):
+    """Volver a buscar ya estas categorías aunque estén al día."""
+    indices = [i for i in dict.fromkeys(indices) if 0 <= i < len(CATEGORIAS)]
+    with _lock:
+        for i in indices:
+            if i not in _vigiladas:
+                _vigiladas.append(i)
+        _forzadas[:] = indices
+        num = _estado["en_proceso_numero"]
+        _guardar_vigiladas()
+    if num is not None and (num - 1) not in indices:
+        _cancelar_actual.set()
+    _despertar.set()
+
+
+def limpiar():
+    """No buscar nada (hasta que el usuario vuelva a elegir)."""
+    vigilar([])
 
 
 def resumen_estado():
     with _lock:
-        actualizadas = [c.get("actualizado") for c in _estado["categorias"].values() if c.get("actualizado")]
+        pend = [CATEGORIAS[i]["name"] for i in _pendientes()]
+        if _estado["en_proceso"] in pend:
+            pend.remove(_estado["en_proceso"])
+        for i in reversed(_forzadas):
+            n = CATEGORIAS[i]["name"]
+            if n in pend:
+                pend.remove(n)
+            pend.insert(0, n)
         return {
             "total": len(CATEGORIAS),
-            "con_datos": len(_estado["categorias"]),
+            "vigiladas": [CATEGORIAS[i]["name"] for i in _vigiladas],
             "en_proceso": _estado["en_proceso"],
             "en_proceso_numero": _estado["en_proceso_numero"],
             "en_proceso_desde": _estado["en_proceso_desde"],
-            "fase": _estado["fase"],
-            "proxima_vuelta": _estado["proxima_vuelta"],
-            "buscador_activo": hilo_vivo(),
-            "reinicios_hilo": _estado["reinicios_hilo"],
             "paginas_hechas": _estado["paginas_hechas"],
             "paginas_total": _estado["paginas_total"],
-            "revisadas_en_vuelta": _estado["revisadas_en_vuelta"] if _estado["inicio_vuelta"] else None,
-            "inicio_vuelta": _estado["inicio_vuelta"],
-            "ultima_vuelta_completa": _estado["ultima_vuelta_completa"],
-            "ultima_actualizacion": max(actualizadas) if actualizadas else None,
-            "en_cola": [CATEGORIAS[i]["name"] for i in _prioridad],
+            "fase": _estado["fase"],
+            "proxima_revision": _estado["proxima_revision"],
+            "por_buscar": pend,
+            "buscador_activo": hilo_vivo(),
+            "reinicios_hilo": _estado["reinicios_hilo"],
             "servidor_ahora": _ahora(),
         }
 

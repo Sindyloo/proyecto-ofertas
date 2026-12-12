@@ -45,3 +45,6 @@ Thumbs.db
 # Logs
 *.log
 
+
+# Selección de categorías del servidor (se genera sola)
+vigiladas.json

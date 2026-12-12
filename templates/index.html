@@ -748,7 +748,8 @@
             if (!e) return;
             ultimoEstado = e;
             document.getElementById('panel-busqueda').style.display = 'block';
-            var cola = e.en_cola || [];
+            var porBuscar = e.por_buscar || [];
+            var vigiladas = e.vigiladas || [];
             var actual = document.getElementById('busqueda-actual');
             var barraWrap = document.getElementById('busqueda-barra-wrap');
             var barra = document.getElementById('busqueda-barra');
@@ -762,37 +763,34 @@
                     barraWrap.style.display = 'block';
                     barra.style.width = Math.round(100 * e.paginas_hechas / e.paginas_total) + '%';
                 }
-            } else if (e.fase === 'iniciando') {
-                actual.innerHTML = '⏳ El servidor acaba de arrancar. Empieza a buscar en unos segundos.';
-            } else if (e.fase === 'descansando') {
-                actual.innerHTML = '✅ Todo revisado. Próxima revisión a las ' + horaCorta(e.proxima_vuelta) + '.';
+            } else if (!vigiladas.length) {
+                actual.innerHTML = '😴 No está buscando nada. Marca categorías y pulsa <strong>Ver categorías seleccionadas</strong>.';
+            } else if (e.fase === 'al_dia') {
+                actual.innerHTML = '✅ Tus ' + vigiladas.length + ' categorías están al día. Próxima revisión a las ' + horaCorta(e.proxima_revision) + '.';
             } else {
-                actual.innerHTML = '⏳ Pasando a la siguiente categoría…';
+                actual.innerHTML = '⏳ Preparando la siguiente búsqueda…';
             }
-            document.getElementById('busqueda-cola').innerHTML = cola.length
-                ? 'Después sigue con las que pediste: <strong>' + cola.map(nombreBonito).join(', ') + '</strong>'
+            document.getElementById('busqueda-cola').innerHTML = porBuscar.length
+                ? 'Faltan por buscar: <strong>' + porBuscar.map(nombreBonito).join(', ') + '</strong>'
                 : '';
-            var vuelta = '';
-            if (e.revisadas_en_vuelta !== null && e.revisadas_en_vuelta !== undefined) {
-                vuelta = 'Revisadas en esta vuelta: ' + e.revisadas_en_vuelta + ' de ' + e.total + ' categorías.';
-            }
-            if (e.ultima_vuelta_completa) vuelta += ' Última revisión completa: ' + textoFecha(e.ultima_vuelta_completa) + '.';
-            document.getElementById('busqueda-vuelta').textContent = vuelta;
+            document.getElementById('busqueda-vuelta').textContent = vigiladas.length
+                ? 'El servidor busca solo tus ' + vigiladas.length + ' categorías elegidas.'
+                : '';
 
             // Tarjetas de categorías que aún no tienen datos
             document.querySelectorAll('.categoria[data-pendiente="1"]').forEach(function(div) {
                 var nombre = div.getAttribute('data-nombre');
-                var pos = cola.indexOf(nombre);
+                var pos = porBuscar.indexOf(nombre);
                 var etiqueta, texto;
                 if (nombre === e.en_proceso) {
                     etiqueta = 'Buscando…';
                     texto = '🔎 Buscando esta categoría ahora' + (e.paginas_total ? ' (página ' + e.paginas_hechas + ' de ' + e.paginas_total + ')' : '') + '. Aparecerá aquí sola.';
                 } else if (pos >= 0) {
-                    etiqueta = 'En cola #' + (pos + 1);
-                    texto = '⏳ Va en el puesto ' + (pos + 1) + ' de la cola. Aparecerá aquí sola, no hace falta recargar.';
+                    etiqueta = 'Turno ' + (pos + 1);
+                    texto = '⏳ Le toca en el turno ' + (pos + 1) + '. Aparecerá aquí sola, no hace falta recargar.';
                 } else {
                     etiqueta = 'Sin datos aún';
-                    texto = '⏳ Todavía no se ha buscado. El servidor llegará a ella en su recorrido.';
+                    texto = '⏳ Todavía no hay datos de esta categoría.';
                 }
                 var cont = div.querySelector('.categoria-header .contador');
                 if (cont) cont.textContent = etiqueta;
@@ -843,18 +841,13 @@
                     totalCategorias = d.estado.total;
                     pintarCategorias(d.categorias);
                     renderizarGrillaMarcasSeleccionadas();
-                    statusText.textContent = 'Mostrando ' + indices.length + ' categorías con ' + descuentoMinimo() + '% o más de descuento.';
+                    statusText.textContent = 'Mostrando ' + indices.length + ' categorías con ' + descuentoMinimo() + '% o más de descuento. El servidor busca solo estas y las mantiene al día.';
                     mostrarEstado(d.estado);
-                    // Las que aún no tienen datos se piden solas al servidor (van primero)
-                    var sinDatos = d.categorias.filter(function(c) { return c.pendiente; }).map(function(c) { return c.numero - 1; });
-                    // La cola pasa a ser exactamente lo marcado ahora (se descarta lo anterior)
-                    fetch('/api/refrescar?reemplazar=1&include=' + sinDatos.join(','), { method: 'POST' })
+                    // Lo marcado pasa a ser lo ÚNICO que busca el servidor
+                    fetch('/api/vigilar?include=' + indices.join(','), { method: 'POST' })
                         .then(function(r) { return r.json(); })
                         .then(function(r) { mostrarEstado(r.estado); })
                         .catch(function() {});
-                    if (sinDatos.length) {
-                        statusText.textContent = 'Mostrando ' + indices.length + ' categorías. ' + sinDatos.length + ' aún no tienen datos: ya se pidieron al servidor y aparecerán solas.';
-                    }
                     clearInterval(temporizadorConsulta);
                     temporizadorConsulta = setInterval(consultarCambios, CONSULTA_CADA_MS);
                 })
@@ -1186,7 +1179,7 @@
                 alert('Selecciona al menos una categoría.');
                 return;
             }
-            fetch('/api/refrescar?reemplazar=1&include=' + selected.join(','), { method: 'POST' })
+            fetch('/api/refrescar?include=' + selected.join(','), { method: 'POST' })
                 .then(function(r) { return r.json(); })
                 .then(function(d) {
                     statusText.textContent = 'Listo: el servidor volverá a buscar esas categorías antes que las demás. Se actualizarán aquí solas.';
@@ -1208,13 +1201,17 @@
             fetch('/api/limpiar', { method: 'POST' })
                 .then(function(r) { return r.json(); })
                 .then(function(d) {
-                    statusText.textContent = '🧹 Listo: pantalla y cola vacías. Marca las categorías que quieras y pulsa «Ver categorías seleccionadas».';
+                    statusText.textContent = '🧹 Listo: el servidor ya no busca nada. Marca las categorías que quieras y pulsa «Ver categorías seleccionadas».';
                     mostrarEstado(d.estado);
                 })
                 .catch(function(err) { statusText.textContent = 'No se pudo limpiar la cola: ' + err.message; });
         });
 
-        // (Sin carga automática al abrir: solo se busca lo que el usuario pide)
+        // Al abrir solo se muestra qué está haciendo el servidor (no se carga ni se pide nada)
+        fetch('/api/estado').then(function(r) { return r.json(); }).then(mostrarEstado).catch(function() {});
+        setInterval(function() {
+            if (!mostradas.length) fetch('/api/estado').then(function(r) { return r.json(); }).then(mostrarEstado).catch(function() {});
+        }, CONSULTA_CADA_MS);
 
         // Funciones para el modal de imagen
         function abrirModalImagen(urlImagen, nombreProducto) {
