@@ -4,9 +4,15 @@ import json
 import re
 import time
 import random
+import os
 from urllib.parse import urlencode, urlparse, parse_qs, urlunparse
 
 API_URL = "https://www.falabella.com.pe/s/browse/v1/listing/pe"
+
+# Descuento mínimo con el que el servidor GUARDA ofertas. La página luego deja
+# elegir el mínimo a mostrar (30%, 40%, 50%...). Se cambia en Render con la
+# variable de entorno DESCUENTO_MINIMO_BUSQUEDA.
+DESCUENTO_MINIMO_BUSQUEDA = float(os.environ.get("DESCUENTO_MINIMO_BUSQUEDA", "30"))
 ADIDAS_API_BASE = "https://www.adidas.pe"
 
 # Definir todas las categorías a consultar
@@ -20,18 +26,17 @@ CATEGORIAS = [
     {"id": "cat1470530", "name": "Sandalias"},
     {"id": "CATG36068", "name": "Menaje", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
     {"id": "cat40474", "name": "Iluminacion", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
-    {"id": "CATG14326", "name": "Accesorios", "vendedores": "FALABELLA::SODIMAC"},
+    {"id": "CATG46360", "name": "Accesorios-Moda", "vendedores": "FALABELLA::SODIMAC"},
     {"id": "cat11140487", "name": "Dermocosmetica", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
     {"id": "cat4220604", "name": "Carteras-y-bolsos"},
     {"id": "adidas_mujer_60", "name": "🔥 ADIDAS MUJER > 40%", "tipo": "adidas", "url": "/mujer?grid=true&sale_percentage_es_pe=50%7C55%7C60%7C70&sort=price-low-to-high", "descuento_minimo": 30},
     {"id": "cat13920465", "name": "Utiles-de-aseo-y-limpieza", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
     {"id": "cat11380472", "name": "Navidad", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
     {"id": "cat4100462", "name": "Moda-Mujer"},
-    {"id": "G16130113", "name": "Belleza", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
-    {"id": "cat40498", "name": "Dermocosmetica", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat40498", "name": "Belleza-higiene-y-salud", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
     {"id": "CATG12022", "name": "Moda-Hombre", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
     {"id": "cat40497", "name": "Mundo-Bebe", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
-    {"id": "CATG35344", "name": "Ninos-y-Juguetes", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "CATG34943", "name": "Jugueteria", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
     {"id": "cat6370551", "name": "Televisores-Smart-TV", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
     {"id": "cat800582", "name": "Audifonos", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
     {"id": "cat1830468", "name": "Smartwatch-y-wearables", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
@@ -49,8 +54,38 @@ CATEGORIAS = [
     {"id": "cat50684", "name": "Dormitorio", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
     {"id": "CATG46233", "name": "Pinturas", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
     {"id": "cat8050466", "name": "Mascotas", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
-    {"id": "cat40727", "name": "Perfumes"}
-
+    {"id": "cat40727", "name": "Perfumes"},
+    # Categorías nuevas (validadas contra la API el 2026-12-11)
+    {"id": "CATG34760", "name": "Zona-Gamer", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat40556", "name": "Videojuegos", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat50678", "name": "Computadoras", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat40488", "name": "Audio", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat40812", "name": "Camaras-y-fotografia", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat11190471", "name": "Domotica-y-Smart-Home", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat11170486", "name": "Climatizacion", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat40487", "name": "Aspirado-y-Limpieza", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat40700", "name": "Muebles", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "CATG11948", "name": "Jardin-y-terraza", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "CATG46232", "name": "Herramientas-y-maquinas", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "CATG11944", "name": "Automotriz", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat40500", "name": "Bicicletas", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat11510475", "name": "Moda-Infantil", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat9090478", "name": "Relojes", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat4350568", "name": "Joyas-para-mujer", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat6880492", "name": "Maletas", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat13270462", "name": "Escritorio-y-papeleria", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    # Supermercado (Tottus dentro de Falabella). Tomadas del menú de Falabella el
+    # 2026-12-12; no se pudieron validar contra la API por un bloqueo 429 temporal.
+    {"id": "cat13380486", "name": "Bebidas-gaseosas-aguas-y-jugos", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat13380485", "name": "Dulces-snacks-y-bocaditos", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat13380487", "name": "Despensa-abarrotes", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat13380481", "name": "Cafe", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "CATG14214", "name": "Panetones", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat13380484", "name": "Cervezas", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat13380479", "name": "Vinos", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "CATG14729", "name": "Licores", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat13920468", "name": "Detergentes-y-cuidado-de-ropa", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
+    {"id": "cat9630497", "name": "Panales-y-toallas-humedas", "vendedores": "FALABELLA::TOTTUS::SODIMAC"},
 ]
 
 # ============================================================================
@@ -494,87 +529,124 @@ def obtener_ofertas_adidas_por_categoria(categoria):
 # FUNCIONES PARA FALABELLA (ORIGINALES)
 # ============================================================================
 
-def obtener_productos_de_categoria(category_id, category_name, max_pages=None, vendedores=None):
-    """Obtiene productos de una categoría específica, iterando sobre múltiples páginas hasta que no haya más productos"""
-    all_results = []
-    headers = {
-        "Accept": "application/json"
-    }
-    
-    # Límite máximo de seguridad para evitar bucles infinitos (1000 páginas)
-    MAX_PAGES_SAFETY = 1000
-    page = 1
-    
-    while True:
-        # Verificar límite de seguridad
-        if max_pages and page > max_pages:
-            break
-        if page > MAX_PAGES_SAFETY:
-            break
-        
-        params = {
-            "sortBy": "derived.price.search,asc",
-            "latLong": '{"latitude":"-12.0510554271","longitude":"-77.0490377322"}',
-            "categoryId": category_id,
-            "categoryName": category_name,
-            "pgid": "2",
-            "pid": "799c102f-9b4c-44be-a421-23e366a63b82",
-            "zones": "PPE3630,IBIS_51,PPE3342,PPE3576,PPE4714,PPE1112,PPE3601,150100,PPE3627,PPE3628,912_LIMA_2,PPE1280,150000,PPE4,PPE3634,912_LIMA_1,PPE1279,150101,PPE344,PPE4726,IBIS_33,PPE2552,BATERIAS_AL_TOQUE,PPE4724,PPE2485,PPE4713,PPE3059,PPE3629,PPE2492,IMP_2,PPE3331,PPE1091,PERF_TEST,PPE1653,IBIS_99,PPE3578,OLVAA_81,PPE2815,IMP_1,PPE3164,3202,PPE3618,PPE4746,IBIS_110,PPE3659,PPE2918,IBIS_120,PPE4722,INT_CXP,PPE4684,URBANO_83,PPE2429,PPE3152,PPE4725,GARDEN_BY_DFZ,PPE4704,CHAPA_ESA_FLOR_DIRECTO,PPE4703,LIMA_URB1_DIRECTO,PPE2511,PPE4740",
-            # Filtro para vendedores: usar el especificado o el predeterminado
-            "f.derived.variant.sellerId": vendedores if vendedores else "FALABELLA::TOTTUS::SODIMAC",
-            # Parámetro de paginación
-            "page": str(page)
-        }
+# Sesión HTTP compartida (reutiliza conexiones) y paginación en paralelo
+_HTTP = requests.Session()
+_HTTP.headers.update({
+    "Accept": "application/json",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+})
+# Páginas que se piden a la vez. Más = más rápido pero más riesgo de que
+# Falabella bloquee con 429. Como la búsqueda corre en segundo plano, 2 basta.
+PAGINAS_EN_PARALELO = int(os.environ.get("PAGINAS_EN_PARALELO", "2"))
+PRODUCTOS_POR_PAGINA = 48
 
+
+def _pedir_pagina(params, page, intentos=5):
+    """Pide una página a la API con reintentos. Si Falabella responde 429
+    (demasiadas peticiones) espera cada vez más antes de volver a intentar."""
+    p = dict(params, page=str(page))
+    ultimo_error = None
+    for intento in range(intentos):
+        espera = 1.5 * (intento + 1)
         try:
-            r = requests.get(API_URL, params=params, headers=headers, timeout=15)
-            r.raise_for_status()
+            r = _HTTP.get(API_URL, params=p, timeout=20)
+            if r.status_code == 429:
+                ra = r.headers.get("Retry-After", "")
+                espera = float(ra) if ra.isdigit() else 5 * (intento + 1)
+                raise requests.exceptions.HTTPError("HTTP 429")
+            if r.status_code >= 500:
+                raise requests.exceptions.HTTPError(f"HTTP {r.status_code}")
+            if r.status_code >= 400:
+                # Otros 4xx (ej. 409 pasando la página 200) no se arreglan reintentando
+                raise ValueError(f"HTTP {r.status_code}")
             response_data = r.json()
-            
-            # La nueva API devuelve los datos en data.results
-            data = response_data.get("data", {})
-            
-            # Debug temporal: verificar estructura
-            if not data.get("results"):
-                # Intentar directamente en response_data
-                if "results" in response_data:
-                    data = response_data
-            
-            results = data.get("results", [])
-            
-            # Si no hay resultados, detener la paginación
-            if not results:
-                if page == 1:
-                    print(f"DEBUG: [obtener_productos_de_categoria] Categoría '{category_name}' (ID: {category_id}): No se obtuvieron resultados en la primera página", file=sys.stderr, flush=True)
-                break
-            
-            # Agregar información de categoría a cada producto
-            for result in results:
-                if isinstance(result, dict):
-                    result["_categoria"] = category_name
-                    result["_categoria_id"] = category_id
-            
-            all_results.extend(results)
-            
-            # Si recibimos menos productos de los esperados (típicamente 48), probablemente es la última página
-            if len(results) < 48:
-                break
-            
-            # Incrementar página para la siguiente iteración
-            page += 1
-                
-        except requests.exceptions.Timeout:
-            print(f"ERROR: [obtener_productos_de_categoria] Timeout para categoría '{category_name}' (ID: {category_id}) en página {page}", file=sys.stderr, flush=True)
-            break  # Detener si hay timeout
+            data = response_data.get("data", {}) or {}
+            if not data.get("results") and "results" in response_data:
+                data = response_data
+            return data
+        except ValueError as e:
+            if str(e).startswith("HTTP 4"):
+                raise
+            ultimo_error = e
         except requests.exceptions.RequestException as e:
-            print(f"ERROR: [obtener_productos_de_categoria] Error de petición para categoría '{category_name}' (ID: {category_id}) en página {page}: {e}", file=sys.stderr, flush=True)
-            break  # Detener si hay error
+            ultimo_error = e
+        if intento < intentos - 1:
+            time.sleep(espera + random.random())
+    raise ultimo_error
+
+
+def obtener_productos_de_categoria(category_id, category_name, max_pages=None, vendedores=None):
+    """Obtiene todos los productos de una categoría. Lee la página 1 para saber
+    cuántas páginas hay y luego descarga el resto en paralelo."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    # La API no entrega más allá de la página 200 (responde 409 Conflict)
+    MAX_PAGES_SAFETY = 200
+    params = {
+        "sortBy": "derived.price.search,asc",
+        "latLong": '{"latitude":"-12.0510554271","longitude":"-77.0490377322"}',
+        "categoryId": category_id,
+        "categoryName": category_name,
+        "pgid": "2",
+        "pid": "799c102f-9b4c-44be-a421-23e366a63b82",
+        "zones": "PPE3630,IBIS_51,PPE3342,PPE3576,PPE4714,PPE1112,PPE3601,150100,PPE3627,PPE3628,912_LIMA_2,PPE1280,150000,PPE4,PPE3634,912_LIMA_1,PPE1279,150101,PPE344,PPE4726,IBIS_33,PPE2552,BATERIAS_AL_TOQUE,PPE4724,PPE2485,PPE4713,PPE3059,PPE3629,PPE2492,IMP_2,PPE3331,PPE1091,PERF_TEST,PPE1653,IBIS_99,PPE3578,OLVAA_81,PPE2815,IMP_1,PPE3164,3202,PPE3618,PPE4746,IBIS_110,PPE3659,PPE2918,IBIS_120,PPE4722,INT_CXP,PPE4684,URBANO_83,PPE2429,PPE3152,PPE4725,GARDEN_BY_DFZ,PPE4704,CHAPA_ESA_FLOR_DIRECTO,PPE4703,LIMA_URB1_DIRECTO,PPE2511,PPE4740",
+        # Filtro para vendedores: usar el especificado o el predeterminado
+        "f.derived.variant.sellerId": vendedores if vendedores else "FALABELLA::TOTTUS::SODIMAC",
+    }
+
+    def marcar(results):
+        for result in results:
+            if isinstance(result, dict):
+                result["_categoria"] = category_name
+                result["_categoria_id"] = category_id
+        return results
+
+    try:
+        data = _pedir_pagina(params, 1)
+    except Exception as e:
+        print(f"ERROR: [obtener_productos_de_categoria] Categoría '{category_name}' (ID: {category_id}) página 1: {e}", file=sys.stderr, flush=True)
+        raise RuntimeError(f"No se pudo leer la página 1 de '{category_name}': {e}")
+
+    if "altUrl" in data:
+        print(f"ERROR: [obtener_productos_de_categoria] El ID '{category_id}' ({category_name}) no es una categoría válida en Falabella", file=sys.stderr, flush=True)
+        return []
+
+    all_results = marcar(data.get("results", []) or [])
+    if not all_results:
+        print(f"DEBUG: [obtener_productos_de_categoria] Categoría '{category_name}' (ID: {category_id}): No se obtuvieron resultados en la primera página", file=sys.stderr, flush=True)
+        return []
+
+    total = (data.get("pagination") or {}).get("count") or 0
+    total_pages = min(-(-total // PRODUCTOS_POR_PAGINA), MAX_PAGES_SAFETY)
+    if max_pages:
+        total_pages = min(total_pages, max_pages)
+    if total_pages <= 1:
+        return all_results
+
+    import threading
+    abortar = threading.Event()
+    fallos = []
+
+    def pagina(page):
+        if abortar.is_set():
+            return []
+        try:
+            return marcar(_pedir_pagina(params, page).get("results", []) or [])
         except Exception as e:
-            print(f"ERROR: [obtener_productos_de_categoria] Error inesperado para categoría '{category_name}' (ID: {category_id}) en página {page}: {e}", file=sys.stderr, flush=True)
-            import traceback
-            traceback.print_exc(file=sys.stderr)
-            break
-    
+            print(f"ERROR: [obtener_productos_de_categoria] Categoría '{category_name}' (ID: {category_id}) página {page}: {e}", file=sys.stderr, flush=True)
+            fallos.append(page)
+            if len(fallos) >= 3:
+                abortar.set()  # Falabella está bloqueando: no seguir insistiendo
+            return []
+
+    with ThreadPoolExecutor(max_workers=PAGINAS_EN_PARALELO) as pool:
+        for results in pool.map(pagina, range(2, total_pages + 1)):
+            all_results.extend(results)
+
+    if abortar.is_set():
+        # Resultado incompleto: mejor no reemplazar las ofertas que ya había
+        raise RuntimeError(f"Categoría '{category_name}' incompleta: fallaron {len(fallos)} páginas (posible bloqueo 429)")
+
     return all_results
 
 def procesar_productos_de_categoria(results, category_name, marcas_omitir_adicionales=None, marca_especial=None, descuento_minimo=None):
@@ -583,8 +655,8 @@ def procesar_productos_de_categoria(results, category_name, marcas_omitir_adicio
     productos_sin_filtro = 0
     productos_con_descuento_insuficiente = 0
     
-    # Si hay marca especial y descuento mínimo, usar esos valores; si no, usar 50% por defecto
-    descuento_requerido = descuento_minimo if descuento_minimo is not None else 60
+    # Si la categoría define su propio descuento mínimo se usa ese; si no, el piso general
+    descuento_requerido = descuento_minimo if descuento_minimo is not None else DESCUENTO_MINIMO_BUSQUEDA
     
     # Función recursiva para buscar texto de disponibilidad en toda la estructura
     def buscar_texto_disponibilidad(obj, path="", resultados=None):
@@ -910,7 +982,7 @@ def procesar_productos_de_categoria(results, category_name, marcas_omitir_adicio
             print(f"DEBUG: Producto sin campo de disponibilidad omitido: {nombre[:50]}... (precio: {precio}, descuento: {descuento_num:.1f}%)", file=sys.stderr, flush=True)
             continue
         
-        # Filtrar productos según el descuento requerido (50% por defecto, o el especificado)
+        # Filtrar productos según el descuento requerido (DESCUENTO_MINIMO_BUSQUEDA o el de la categoría)
         # Usar >= para incluir productos con exactamente el descuento requerido
         if descuento_num < descuento_requerido:
             productos_con_descuento_insuficiente += 1
@@ -1001,9 +1073,7 @@ def obtener_ofertas_por_categoria(categoria):
         
     except Exception as e:
         print(f"ERROR: [obtener_ofertas_por_categoria] Error procesando categoría '{category_name}' (ID: {category_id}): {e}", file=sys.stderr, flush=True)
-        import traceback
-        traceback.print_exc(file=sys.stderr)
-        return {"categoria": category_name, "productos": []}
+        return {"categoria": category_name, "productos": [], "error": str(e)}
 
 def obtener_ofertas():
     # Obtener productos de todas las categorías

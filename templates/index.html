@@ -509,9 +509,8 @@
 <body>
     <h1>Ofertas por Categoría</h1>
     <div id="status" class="status">
-        <div id="status-text">Selecciona categorías y haz clic en Cargar categorías seleccionadas.</div>
+        <div id="status-text">El servidor busca ofertas solo, aunque cierres la página. Selecciona categorías y haz clic en Ver categorías seleccionadas.</div>
         <div id="progress"></div>
-        <button type="button" id="btn-reintentar" style="display: none; margin-top: 8px; padding: 8px 16px; cursor: pointer;">Reintentar</button>
     </div>
     <!-- Grilla fija: solo marcas seleccionadas con más de X% descuento (datos en duro) -->
     <div id="grilla-marcas-seleccionadas" class="grilla-marcas-seleccionadas" style="display: none;">
@@ -537,14 +536,28 @@
             </table>
         </div>
     </div>
+    <div class="filtro-descuento-global" style="margin-top: 20px; padding: 12px; background: #fff3e0; border-radius: 8px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+        <label for="filtro-descuento-global"><strong>Descuento mínimo:</strong></label>
+        <select id="filtro-descuento-global" style="padding: 8px; font-size: 16px;">
+            <option value="30">30% o más</option>
+            <option value="40">40% o más</option>
+            <option value="50">50% o más</option>
+            <option value="60">60% o más</option>
+            <option value="70">70% o más</option>
+            <option value="80">80% o más</option>
+            <option value="90">90% o más</option>
+        </select>
+        <span style="color: #666; font-size: 14px;">Se aplica a todas las categorías.</span>
+    </div>
     <h2 style="margin-top: 24px;">Selecciona categorías a cargar</h2>
     <div id="selector-categorias" class="selector-categorias">
         {% for categoria in categorias %}
         <label class="cat-label"><input type="checkbox" class="cat-checkbox" value="{{ loop.index0 }}"> {{ categoria.name }}</label>
         {% endfor %}
         <div style="margin-top: 12px; display: flex; gap: 10px; flex-wrap: wrap;">
-            <button type="button" id="btn-cargar-seleccion">Cargar categorías seleccionadas</button>
-            <button type="button" id="btn-cargar-todas">Cargar todas las categorías</button>
+            <button type="button" id="btn-cargar-seleccion">Ver categorías seleccionadas</button>
+            <button type="button" id="btn-cargar-todas">Ver todas las categorías</button>
+            <button type="button" id="btn-actualizar-ahora" title="Pide al servidor que busque primero estas categorías">Buscar ahora las seleccionadas</button>
         </div>
     </div>
     <h2 style="margin-top: 24px;">Categorías cargadas</h2>
@@ -685,30 +698,97 @@
         let indicesMostradosEstaCarga = [];
         let nombresMostradosEstaCarga = [];
 
-        function runStream(includeIndices, targetContainer, useCycle) {
-            currentStreamContainer = targetContainer;
-            useCycleForStream = useCycle;
-            var url = '/api/ofertas/stream?';
-            if (includeIndices && includeIndices.length) {
-                url += 'include=' + encodeURIComponent(includeIndices.join(','));
-            } else {
-                var shownIndicesStr = localStorage.getItem('ofertas_shown_indices') || '';
-                var shownNamesStr = localStorage.getItem('ofertas_shown_names') || '';
-                var shownIndices = shownIndicesStr ? shownIndicesStr.split(',').map(function(s) { return parseInt(s.trim(), 10); }).filter(function(n) { return !isNaN(n); }) : [];
-                var shownNames = shownNamesStr ? shownNamesStr.split(',').map(function(s) { return (s || '').trim(); }).filter(Boolean) : [];
-                url += 'limit=' + LIMITE_POR_PAGINA;
-                if (shownIndices.length) url += '&exclude=' + encodeURIComponent(shownIndices.join(','));
-                if (shownNames.length) url += '&exclude_names=' + encodeURIComponent(shownNames.join(','));
-            }
-            var eventSource = new EventSource(url);
-            eventSource.onmessage = onStreamMessage.bind(null, eventSource);
-            eventSource.onerror = function() {
-                statusText.textContent = 'Error al cargar ofertas.';
-                eventSource.close();
-                var btn = document.getElementById('btn-reintentar');
-                if (btn) { btn.style.display = 'inline-block'; btn.onclick = function() { btn.style.display = 'none'; runStream(includeIndices, targetContainer, useCycle); }; }
-            };
+        // ---- Lectura de lo que el servidor ya buscó en segundo plano ----
+        let mostradas = [];                    // índices (0-based) en pantalla
+        let ultimaActualizacionVista = null;   // fecha más reciente recibida
+        let temporizadorConsulta = null;
+        const CONSULTA_CADA_MS = 60000;
+        const selectDescuento = document.getElementById('filtro-descuento-global');
+        selectDescuento.value = localStorage.getItem('ofertas_descuento_minimo') || '50';
+        function descuentoMinimo() { return parseInt(selectDescuento.value, 10) || 0; }
+        selectDescuento.addEventListener('change', function() {
+            localStorage.setItem('ofertas_descuento_minimo', selectDescuento.value);
+            if (mostradas.length) cargarCategorias(mostradas);
+        });
+
+        function textoFecha(iso) {
+            if (!iso) return '-';
+            var d = new Date(iso);
+            if (isNaN(d)) return iso;
+            return d.toLocaleString('es-PE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
         }
+
+        function mostrarEstado(e) {
+            if (!e) return;
+            var t = e.en_proceso
+                ? 'Servidor buscando ahora: ' + e.en_proceso + ' (' + e.en_proceso_numero + ' de ' + e.total + ').'
+                : 'Servidor en pausa hasta la próxima vuelta.';
+            t += ' Categorías con datos: ' + e.con_datos + '/' + e.total + '.';
+            if (e.ultima_vuelta_completa) t += ' Última vuelta completa: ' + textoFecha(e.ultima_vuelta_completa) + '.';
+            if (e.en_cola && e.en_cola.length) t += ' En cola: ' + e.en_cola.join(', ') + '.';
+            progress.textContent = t;
+        }
+
+        function pintarCategorias(cats) {
+            cats.forEach(function(c) {
+                if (c.actualizado && (!ultimaActualizacionVista || c.actualizado > ultimaActualizacionVista)) {
+                    ultimaActualizacionVista = c.actualizado;
+                }
+                onStreamMessage(null, { data: JSON.stringify({
+                    type: 'categoria_completa', categoria: c.categoria, productos: c.productos || [],
+                    numero: c.numero, total: totalCategorias, pendiente: c.pendiente, actualizado: c.actualizado
+                }) });
+            });
+        }
+
+        function cargarCategorias(indices) {
+            indices = indices.slice().sort(function(a, b) { return a - b; });
+            mostradas = indices;
+            localStorage.setItem('ofertas_seleccion', indices.join(','));
+            container.innerHTML = '';
+            productosMarcasSeleccionadas = [];
+            urlsMarcasSeleccionadas = new Set();
+            ultimaActualizacionVista = null;
+            categoriasProcesadas = 0;
+            limiteEsteLote = indices.length;
+            statusText.textContent = 'Cargando ' + indices.length + ' categorías...';
+            fetch('/api/ofertas?include=' + indices.join(',') + '&min=' + descuentoMinimo())
+                .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+                .then(function(d) {
+                    totalCategorias = d.estado.total;
+                    pintarCategorias(d.categorias);
+                    renderizarGrillaMarcasSeleccionadas();
+                    statusText.textContent = 'Mostrando ' + indices.length + ' categorías con ' + descuentoMinimo() + '% o más de descuento. Se actualizan solas cuando el servidor encuentra cambios.';
+                    mostrarEstado(d.estado);
+                    clearInterval(temporizadorConsulta);
+                    temporizadorConsulta = setInterval(consultarCambios, CONSULTA_CADA_MS);
+                })
+                .catch(function(err) {
+                    // Render gratis puede tardar ~1 min en despertar: reintentar
+                    statusText.textContent = 'El servidor está despertando o no responde (' + err.message + '). Reintentando en 10 s...';
+                    setTimeout(function() { cargarCategorias(indices); }, 10000);
+                });
+        }
+
+        function consultarCambios() {
+            if (!mostradas.length) return;
+            var url = '/api/ofertas?include=' + mostradas.join(',') + '&min=' + descuentoMinimo();
+            if (ultimaActualizacionVista) url += '&desde=' + encodeURIComponent(ultimaActualizacionVista);
+            fetch(url)
+                .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+                .then(function(d) {
+                    if (d.categorias.length) {
+                        pintarCategorias(d.categorias);
+                        renderizarGrillaMarcasSeleccionadas();
+                        statusText.textContent = 'Actualizado ' + textoFecha(new Date().toISOString()) + ': ' + d.categorias.map(function(c) { return c.categoria; }).join(', ') + '.';
+                    }
+                    mostrarEstado(d.estado);
+                })
+                .catch(function() { /* se reintenta en la próxima consulta */ });
+        }
+
+        // Al volver a la pestaña o desbloquear el celular, traer cambios al instante
+        document.addEventListener('visibilitychange', function() { if (!document.hidden) consultarCambios(); });
 
         function onStreamMessage(eventSource, event) {
             const data = JSON.parse(event.data);
@@ -724,6 +804,9 @@
                 statusText.textContent = 'Procesando ' + limiteEsteLote + ' categorías...';
             }
             else if (data.type === 'categoria_iniciando') {
+                // Si quedó un "Procesando..." de un intento cortado, quitarlo
+                const previo = document.getElementById(`categoria-${data.numero}`);
+                if (previo) previo.remove();
                 const categoriaDiv = document.createElement('div');
                 categoriaDiv.className = 'categoria';
                 categoriaDiv.id = `categoria-${data.numero}`;
@@ -755,8 +838,15 @@
                     
                     const colorCategoria = obtenerColorCategoria(data.numero);
                     
-                    // Mostrar error si existe
-                    if (data.error) {
+                    if (data.pendiente) {
+                        let pendHTML = '<div class="categoria-header" style="background-color: ' + colorCategoria + ';">';
+                        pendHTML += '<span class="categoria-indice">' + data.numero + '.</span> ';
+                        pendHTML += escapeHtml(data.categoria);
+                        pendHTML += '<span class="contador">En cola</span>';
+                        pendHTML += '</div>';
+                        pendHTML += '<p style="padding: 20px; text-align: center; color: #666;">El servidor todavía no ha buscado esta categoría. Aparecerá aquí sola cuando termine.</p>';
+                        categoriaDiv.innerHTML = pendHTML;
+                    } else if (data.error) {
                         let errorHTML = '<div class="categoria-header" style="background-color: ' + colorCategoria + ';">';
                         errorHTML += '<span class="categoria-indice">' + data.numero + '.</span> ';
                         errorHTML += escapeHtml(data.categoria);
@@ -968,24 +1058,56 @@
             }
         }
 
-        document.getElementById('btn-cargar-seleccion').addEventListener('click', function() {
-            var checkboxes = document.querySelectorAll('.cat-checkbox:checked');
+        function indicesSeleccionados() {
             var selected = [];
-            checkboxes.forEach(function(cb) { selected.push(parseInt(cb.value, 10)); });
+            document.querySelectorAll('.cat-checkbox:checked').forEach(function(cb) { selected.push(parseInt(cb.value, 10)); });
+            return selected;
+        }
+
+        document.getElementById('btn-cargar-seleccion').addEventListener('click', function() {
+            var selected = indicesSeleccionados();
             if (selected.length === 0) {
                 alert('Selecciona al menos una categoría.');
                 return;
             }
-            runStream(selected, container, false);
+            cargarCategorias(selected);
         });
 
         document.getElementById('btn-cargar-todas').addEventListener('click', function() {
-            var allCheckboxes = document.querySelectorAll('.cat-checkbox');
             var allIndices = [];
-            for (var i = 0; i < allCheckboxes.length; i++) { allIndices.push(i); }
-            runStream(allIndices, container, false);
+            var total = document.querySelectorAll('.cat-checkbox').length;
+            for (var i = 0; i < total; i++) { allIndices.push(i); }
+            cargarCategorias(allIndices);
         });
-        
+
+        document.getElementById('btn-actualizar-ahora').addEventListener('click', function() {
+            var selected = indicesSeleccionados();
+            if (selected.length === 0) selected = mostradas;
+            if (selected.length === 0) {
+                alert('Selecciona al menos una categoría.');
+                return;
+            }
+            fetch('/api/refrescar?include=' + selected.join(','), { method: 'POST' })
+                .then(function(r) { return r.json(); })
+                .then(function(d) {
+                    statusText.textContent = 'Listo: el servidor buscará primero esas categorías. Se actualizarán solas aquí.';
+                    mostrarEstado(d.estado);
+                    if (!mostradas.length) cargarCategorias(selected);
+                })
+                .catch(function(err) { statusText.textContent = 'No se pudo pedir la búsqueda: ' + err.message; });
+        });
+
+        // Al abrir la página, mostrar la última selección usada
+        (function restaurarSeleccion() {
+            var guardada = (localStorage.getItem('ofertas_seleccion') || '').split(',')
+                .map(function(x) { return parseInt(x, 10); }).filter(function(n) { return !isNaN(n); });
+            var checks = document.querySelectorAll('.cat-checkbox');
+            guardada = guardada.filter(function(i) { return i < checks.length; });
+            if (!guardada.length) return;
+            guardada.forEach(function(i) { if (checks[i]) checks[i].checked = true; });
+            cargarCategorias(guardada);
+        })();
+
         // Funciones para el modal de imagen
         function abrirModalImagen(urlImagen, nombreProducto) {
             const modal = document.getElementById('modal-imagen');

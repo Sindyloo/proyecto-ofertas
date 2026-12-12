@@ -1,0 +1,263 @@
+"""Búsqueda de ofertas en segundo plano.
+
+Un hilo recorre todas las categorías una y otra vez, sin depender de que haya
+alguien con la página abierta. Los resultados se guardan en memoria y en
+historial_ofertas.json; la página solo lee lo último guardado.
+"""
+import json
+import os
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+
+from scraper import CATEGORIAS, obtener_ofertas_por_categoria
+
+HISTORIAL_FILE = "historial_ofertas.json"
+# Minutos de descanso entre una vuelta completa y la siguiente
+INTERVALO_MINUTOS = float(os.environ.get("INTERVALO_MINUTOS", "20"))
+# Segundos de pausa entre categorías (para no saturar a Falabella y evitar 429)
+PAUSA_ENTRE_CATEGORIAS = float(os.environ.get("PAUSA_ENTRE_CATEGORIAS", "3"))
+# Si una categoría falla (ej. bloqueo 429), esperar esto antes de seguir
+PAUSA_TRAS_FALLO = float(os.environ.get("PAUSA_TRAS_FALLO", "120"))
+
+_lock = threading.Lock()
+_despertar = threading.Event()
+_prioridad = []  # índices pedidos con "Actualizar ahora"
+_iniciado = False
+
+_estado = {
+    "categorias": {},          # nombre -> {categoria, productos, actualizado}
+    "en_proceso": None,        # nombre de la categoría que se está buscando
+    "en_proceso_numero": None,
+    "inicio_vuelta": None,
+    "ultima_vuelta_completa": None,
+    "vueltas": 0,
+}
+
+
+def _ahora():
+    # En UTC con zona horaria: Render corre en UTC y el navegador la pasa a hora de Perú
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def comparar_productos(productos_actuales, productos_anteriores_dict):
+    """Marca productos nuevos y los que bajaron de precio respecto a la vuelta anterior."""
+    productos_anteriores_dict = productos_anteriores_dict or {}
+    for producto in productos_actuales:
+        url = producto.get("url", "")
+        if not url:
+            continue
+        anterior = productos_anteriores_dict.get(url)
+        if not anterior:
+            producto["producto_nuevo"] = True
+            continue
+        try:
+            precio_actual = producto.get("precio", "")
+            if precio_actual.startswith("S/ "):
+                actual = float(precio_actual.replace("S/ ", "").replace(",", ""))
+                ant_str = (anterior.get("precio") or "0").replace("S/ ", "").replace(",", "")
+                ant = float(ant_str) if ant_str else 0
+                if actual < ant or producto.get("descuento_num", 0) > anterior.get("descuento_num", 0):
+                    producto["bajo_precio"] = True
+                    producto["precio_anterior"] = anterior.get("precio", "")
+                    producto["descuento_anterior"] = anterior.get("descuento", "")
+        except (ValueError, TypeError, AttributeError):
+            pass
+
+
+def _cargar_historial():
+    if not os.path.exists(HISTORIAL_FILE):
+        return
+    try:
+        with open(HISTORIAL_FILE, "r", encoding="utf-8") as f:
+            datos = json.load(f)
+    except Exception as e:
+        print(f"ERROR: [FONDO] No se pudo leer el historial: {e}", file=sys.stderr, flush=True)
+        return
+    fecha = datos.get("fecha")
+    nombres = {c.get("name") for c in CATEGORIAS}
+    for c in datos.get("categorias", []):
+        nombre = c.get("categoria")
+        if nombre in nombres and (c.get("productos") or c.get("actualizado")):
+            _estado["categorias"][nombre] = {
+                "categoria": nombre,
+                "productos": c.get("productos", []),
+                "actualizado": c.get("actualizado") or fecha,
+            }
+
+
+def _guardar_historial():
+    with _lock:
+        categorias = [
+            _estado["categorias"][c["name"]]
+            for c in CATEGORIAS if c["name"] in _estado["categorias"]
+        ]
+        datos = {"fecha": _ahora(), "categorias": categorias}
+    try:
+        tmp = HISTORIAL_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(datos, f, ensure_ascii=False)
+        # En Windows el reemplazo puede fallar si otro programa (antivirus,
+        # indexador) tiene el archivo abierto un instante: reintentar
+        for intento in range(5):
+            try:
+                os.replace(tmp, HISTORIAL_FILE)
+                break
+            except PermissionError:
+                if intento == 4:
+                    raise
+                time.sleep(0.5)
+    except Exception as e:
+        print(f"ERROR: [FONDO] No se pudo guardar el historial: {e}", file=sys.stderr, flush=True)
+
+
+def _procesar(idx):
+    categoria = CATEGORIAS[idx]
+    nombre = categoria["name"]
+    with _lock:
+        _estado["en_proceso"] = nombre
+        _estado["en_proceso_numero"] = idx + 1
+        anteriores = {}
+        for c in _estado["categorias"].values():
+            for p in c.get("productos", []):
+                if p.get("url"):
+                    anteriores[p["url"]] = p
+        previo = _estado["categorias"].get(nombre)
+    print(f"DEBUG: [FONDO] Buscando {idx + 1}/{len(CATEGORIAS)}: {nombre}", file=sys.stderr, flush=True)
+    t = time.time()
+    ok = True
+    try:
+        resultado = obtener_ofertas_por_categoria(categoria)
+        if resultado.get("error"):
+            raise RuntimeError(resultado["error"])
+        productos = resultado.get("productos", [])
+        # Si ahora no vino nada pero antes sí había ofertas, lo más probable es un
+        # bloqueo temporal de Falabella (429): se conservan las ofertas anteriores.
+        if not productos and previo and previo.get("productos"):
+            print(f"DEBUG: [FONDO] {nombre}: 0 resultados, se conservan los anteriores", file=sys.stderr, flush=True)
+            with _lock:
+                previo["intento_fallido"] = _ahora()
+            ok = False
+        else:
+            comparar_productos(productos, anteriores)
+            with _lock:
+                _estado["categorias"][nombre] = {
+                    "categoria": nombre,
+                    "productos": productos,
+                    "actualizado": _ahora(),
+                }
+            _guardar_historial()
+        print(f"DEBUG: [FONDO] {nombre}: {len(productos)} ofertas en {time.time() - t:.0f}s", file=sys.stderr, flush=True)
+    except Exception as e:
+        print(f"ERROR: [FONDO] {nombre}: {e}", file=sys.stderr, flush=True)
+        ok = False
+    finally:
+        with _lock:
+            _estado["en_proceso"] = None
+            _estado["en_proceso_numero"] = None
+    if not ok:
+        print(f"DEBUG: [FONDO] Pausa de {PAUSA_TRAS_FALLO:g}s tras fallo en {nombre}", file=sys.stderr, flush=True)
+        time.sleep(PAUSA_TRAS_FALLO)
+    return ok
+
+
+def _atender_prioridad():
+    while True:
+        with _lock:
+            if not _prioridad:
+                return
+            idx = _prioridad.pop(0)
+        _procesar(idx)
+
+
+def _bucle():
+    while True:
+        try:
+            # Primero las que nunca se buscaron o llevan más tiempo sin actualizarse
+            with _lock:
+                orden = sorted(
+                    range(len(CATEGORIAS)),
+                    key=lambda i: (_estado["categorias"].get(CATEGORIAS[i]["name"]) or {}).get("actualizado") or "",
+                )
+                _estado["inicio_vuelta"] = _ahora()
+            for idx in orden:
+                _atender_prioridad()
+                _procesar(idx)
+                time.sleep(PAUSA_ENTRE_CATEGORIAS)
+            with _lock:
+                _estado["ultima_vuelta_completa"] = _ahora()
+                _estado["vueltas"] += 1
+                _estado["inicio_vuelta"] = None
+            print(f"DEBUG: [FONDO] Vuelta completa. Siguiente en {INTERVALO_MINUTOS:g} min", file=sys.stderr, flush=True)
+            fin = time.time() + INTERVALO_MINUTOS * 60
+            while time.time() < fin:
+                _despertar.wait(timeout=max(1, fin - time.time()))
+                _despertar.clear()
+                _atender_prioridad()
+        except Exception as e:
+            print(f"ERROR: [FONDO] Error en el bucle: {e}", file=sys.stderr, flush=True)
+            time.sleep(30)
+
+
+def iniciar():
+    """Arranca el hilo de búsqueda (una sola vez por proceso)."""
+    global _iniciado
+    with _lock:
+        if _iniciado:
+            return
+        _iniciado = True
+    _cargar_historial()
+    threading.Thread(target=_bucle, name="buscador-ofertas", daemon=True).start()
+    print("DEBUG: [FONDO] Búsqueda en segundo plano iniciada", file=sys.stderr, flush=True)
+
+
+def pedir_actualizacion(indices):
+    """Pone categorías al frente de la cola (botón 'Actualizar ahora')."""
+    with _lock:
+        for i in indices:
+            if 0 <= i < len(CATEGORIAS) and i not in _prioridad:
+                _prioridad.append(i)
+    _despertar.set()
+
+
+def resumen_estado():
+    with _lock:
+        actualizadas = [c.get("actualizado") for c in _estado["categorias"].values() if c.get("actualizado")]
+        return {
+            "total": len(CATEGORIAS),
+            "con_datos": len(_estado["categorias"]),
+            "en_proceso": _estado["en_proceso"],
+            "en_proceso_numero": _estado["en_proceso_numero"],
+            "inicio_vuelta": _estado["inicio_vuelta"],
+            "ultima_vuelta_completa": _estado["ultima_vuelta_completa"],
+            "ultima_actualizacion": max(actualizadas) if actualizadas else None,
+            "en_cola": [CATEGORIAS[i]["name"] for i in _prioridad],
+            "servidor_ahora": _ahora(),
+        }
+
+
+def obtener_categorias(indices, desde=None, descuento_minimo=0):
+    """Devuelve las categorías pedidas; con 'desde' solo las actualizadas después
+    y con 'descuento_minimo' solo los productos con al menos ese descuento."""
+    salida = []
+    with _lock:
+        for i in indices:
+            if not 0 <= i < len(CATEGORIAS):
+                continue
+            nombre = CATEGORIAS[i]["name"]
+            c = _estado["categorias"].get(nombre)
+            if desde and (not c or (c.get("actualizado") or "") <= desde):
+                continue
+            salida.append({
+                "numero": i + 1,
+                "categoria": nombre,
+                "productos": [
+                    p for p in (c["productos"] if c else [])
+                    if (p.get("descuento_num") or 0) >= descuento_minimo
+                ],
+                "actualizado": c.get("actualizado") if c else None,
+                "pendiente": c is None,
+                "buscando": _estado["en_proceso"] == nombre,
+            })
+    return salida
